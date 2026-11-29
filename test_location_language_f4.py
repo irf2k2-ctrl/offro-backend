@@ -18,7 +18,7 @@ URL = "https://www.google.com/maps/@{lat},{lng},17z/data=!3d{lat}!4d{lng}"
 # country -> (lat, lng, ISO, what OSM (Nominatim) answers for lang=en / lang=ar, what Google Geocoding answers for en)
 CASES = {
     # Jordan: the reported bug - OSM has no English name for the neighbourhood, so "en" returns Arabic city/area next to an English state
-    "JO": dict(lat=31.7384, lng=35.9340, nom_en={"state": "Amman", "town": "خريبة السوق", "suburb": "منطقة المقابلين"},
+    "JO": dict(lat=31.8985731, lng=35.920963, nom_en={"state": "Amman", "town": "خريبة السوق", "suburb": "منطقة المقابلين"},
                nom_ar={"state": "عمان", "town": "خريبة السوق", "suburb": "منطقة المقابلين"},
                g_en={"state": "Amman Governorate", "city": "Amman", "area": "Khreibet Al-Souq", "subs": ["Al-Muqabalain"]},
                g_ar={"state": "محافظة العاصمة", "city": "عمان", "area": "خريبة السوق", "subs": ["المقابلين"]},
@@ -316,7 +316,10 @@ DENIED = {
     "billing_not_enabled": "You must enable Billing on the Google Cloud Project at https://console.cloud.google.com/project/_/billing/enable Learn more at https://developers.google.com/maps/gmp-get-started",
     "referrer_restricted": "API keys with referer restrictions cannot be used with this API.",
     "ip_or_app_restricted": "This IP, site or mobile application is not authorized to use this API key. Request received from IP address 203.0.113.9, with empty referer",
-    "api_not_enabled_or_not_allowed_for_key": "This API project is not authorized to use this API.",
+    "api_not_enabled_on_project": "This API project is not authorized to use this API.",
+    "api_blocked_by_key_restrictions": "Requests to this API geocoding-backend.googleapis.com method google.maps.geocode.v3.GeocodingService.Geocode are blocked.",
+    "legacy_api_not_enabled": "You're calling a legacy API, which is not enabled for your project.",
+    "key_expired": "The provided API key is expired.",
     "invalid_key": "The provided API key is invalid.",
     "unrecognised": "Something else",
 }
@@ -331,8 +334,8 @@ def test_request_denied_reason_is_classified_logged_safely_and_names_are_kept(pr
     assert (j["state"], j["city"], j["area"]) == ("Amman", "خريبة السوق", "منطقة المقابلين")            # provider names preserved, nothing invented
     assert j["country"] == "JO"
     out = capsys.readouterr().out
-    assert f"reason={code}" in out and "REQUEST_DENIED" in out
-    assert KEY not in out and "203.0.113.9" not in out and "console.cloud.google.com" not in out and "key=" not in out     # no key / IP / raw message
+    assert f"reason={code}" in out and "REQUEST_DENIED" in out and 'message_excerpt="' in out
+    assert KEY not in out and "203.0.113.9" not in out and "key=" not in out     # no key / IP / raw message
 
 
 def test_request_denied_is_not_retried_on_every_request(providers, monkeypatch):
@@ -346,7 +349,7 @@ def test_request_denied_is_not_retried_on_every_request(providers, monkeypatch):
 @pytest.mark.parametrize("path", [gps, pasted], ids=["gps", "pasted-link"])
 def test_jordan_link_with_denied_google_still_resolves_with_original_names(providers, monkeypatch, path):
     log, st = providers
-    st["google_answer"] = {"status": "REQUEST_DENIED", "error_message": DENIED["api_not_enabled_or_not_allowed_for_key"]}
+    st["google_answer"] = {"status": "REQUEST_DENIED", "error_message": DENIED["api_not_enabled_on_project"]}
     monkeypatch.setattr(G, "_google_key", lambda: KEY)
     for lang, want in (("en", ("Amman", "خريبة السوق", "منطقة المقابلين")), ("ar", ("عمان", "خريبة السوق", "منطقة المقابلين"))):
         j = path("JO", lang)
@@ -402,3 +405,84 @@ def test_india_town_level_result_is_unchanged_when_google_has_no_opinion(provide
         assert (j["state"], j["city"], j["area"], j["country"]) == ("Maharashtra", "Baramati", "Kothrud", "IN")
     finally:
         CASES["IN"]["nom_en"] = {"state": "Maharashtra", "city": "Pune", "suburb": "Kothrud"}
+
+
+# ───────────── diagnostics: the message is readable, the secrets are not ─────────────
+def test_redact_removes_key_ip_url_query_and_tokens(monkeypatch):
+    monkeypatch.setattr(G, "_google_key", lambda: KEY)
+    raw = (f"Denied for {KEY} from 203.0.113.9 and 2001:db8::1, see https://console.cloud.google.com/apis/credentials?project=123456789012&key={KEY} "
+           f"mail me@example.com token=abcdef123456 ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd project 123456789012")
+    out = G.redact(raw, limit=1000)
+    for secret in (KEY, "203.0.113.9", "2001:db8::1", "123456789012", "me@example.com", "abcdef123456", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd", "project="):
+        assert secret not in out, (secret, out)
+    assert "console.cloud.google.com/apis/credentials" in out and "Denied for" in out        # the readable part survives
+    assert len(G.redact("word " * 999)) == 200
+
+
+def test_unrecognised_message_is_still_readable_in_the_log(providers, monkeypatch, capsys):
+    log, st = providers
+    st["google_answer"] = {"status": "REQUEST_DENIED", "error_message": f"Brand new Google wording about something unlisted {KEY} 203.0.113.9"}
+    monkeypatch.setattr(G, "_google_key", lambda: KEY)
+    gps("JO", "en")
+    out = capsys.readouterr().out
+    assert "reason=unrecognised" in out and "Brand new Google wording" in out
+    assert KEY not in out and "203.0.113.9" not in out
+
+
+def test_google_message_is_never_sent_to_the_app(providers, monkeypatch):
+    log, st = providers
+    st["google_answer"] = {"status": "REQUEST_DENIED", "error_message": "Requests to this API are blocked for key " + KEY}
+    monkeypatch.setattr(G, "_google_key", lambda: KEY)
+    for lang in ("en", "ar"):
+        for body in (str(gps("JO", lang)), str(pasted("JO", lang))):
+            assert "blocked" not in body and "REQUEST_DENIED" not in body and KEY not in body
+
+
+# ───────────── the actual Jordan point (31.8985731, 35.920963) ─────────────
+def test_jordan_point_is_used_for_every_provider_request(providers, monkeypatch):
+    seen = []
+    log, st = providers
+    import requests as rq
+    inner = rq.get
+    monkeypatch.setattr(G, "_google_key", lambda: KEY)
+    def spy(url, params=None, **kw):
+        seen.append(url if "nominatim" in url else params["latlng"])
+        return inner(url, params=params, **kw)
+    monkeypatch.setattr(rq, "get", spy); monkeypatch.setattr(G.requests, "get", spy)
+    for lang in ("en", "ar"):
+        pasted("JO", lang)
+    assert all(("lat=31.8985731&lon=35.920963" in x) or x == "31.8985731,35.920963" for x in seen), seen
+
+
+@pytest.mark.parametrize("lang,want", [("en", ("Amman", "Amman", "Khreibet Al-Souq")), ("ar", ("عمان", "عمان", "منطقة المقابلين"))])
+def test_jordan_point_simulated_google_success(providers, monkeypatch, lang, want):
+    """SIMULATED Google/Nominatim answers (no live call): the City is the locality, the neighbourhood is the Area."""
+    monkeypatch.setattr(G, "_google_key", lambda: KEY)
+    for path in (gps, pasted):
+        G._CACHE.clear()
+        j = path("JO", lang)
+        assert (j["state"], j["city"], j["area"]) == want and j["country"] == "JO"
+
+
+def test_arabic_request_with_latin_only_google_answer_keeps_the_original_names(providers, monkeypatch):
+    log, st = providers
+    CASES["JO"]["g_ar"], saved = {"state": "Amman Governorate", "city": "Amman", "area": "Khreibet Al-Souq", "subs": ["Khreibet Al-Souq"]}, CASES["JO"]["g_ar"]
+    monkeypatch.setattr(G, "_google_key", lambda: KEY)
+    try:
+        j = gps("JO", "ar")
+        assert (j["state"], j["city"], j["area"]) == ("عمان", "خريبة السوق", "منطقة المقابلين")            # no Arabic from Google: provider names kept
+    finally:
+        CASES["JO"]["g_ar"] = saved
+
+
+def test_diagnostic_script_never_prints_the_key(monkeypatch, capsys):
+    import importlib.util, os
+    spec = importlib.util.spec_from_file_location("chk", os.path.join(os.path.dirname(__file__), "tools", "check_google_geocoding.py"))
+    chk = importlib.util.module_from_spec(spec); spec.loader.exec_module(chk)
+    monkeypatch.setattr(G, "_google_key", lambda: KEY)
+    answers = iter([_Resp({"status": "REQUEST_DENIED", "error_message": "Requests to this API are blocked. key=" + KEY}),
+                    _Resp({"status": "OK", "results": [{"address_components": [{"long_name": "Amman", "types": ["locality"]}]}]})])
+    monkeypatch.setattr(chk.requests, "get", lambda *a, **k: next(answers))
+    assert chk.main(["x"]) == 1
+    out = capsys.readouterr().out
+    assert KEY not in out and "reason=api_blocked_by_key_restrictions" in out and "city='Amman'" in out

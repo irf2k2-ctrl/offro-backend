@@ -8,6 +8,7 @@ language and, when it is in the wrong script, looked up again through the remain
 Rules: never translate or invent a name; never pick a "similar" place; keep the provider's own name when no provider has one in the
 requested language (graceful fallback); never touch coordinates or the country. Works for every country (no country-specific code)."""
 import os
+import re
 import time
 import unicodedata
 
@@ -65,15 +66,24 @@ def _components_to_fields(components):
 
 
 # ── Google Geocoding: why it can answer REQUEST_DENIED, and a safe way to say so ──────────────────────────────────────────────
-# Only these fixed words are ever logged - never the key, the request URL, the caller's IP or Google's raw message text.
+# Google's `error_message` is the only place the precise reason is given. It is matched against the messages Google documents/uses
+# (most specific first); whatever it says, a REDACTED excerpt is logged as well, so an unlisted message can still be read and mapped.
 _DENIED_REASONS = (
     ("billing", "billing_not_enabled", "Billing is not enabled on the Google Cloud project that owns this key."),
     ("referer restrictions", "referrer_restricted", "The key has an HTTP-referrer restriction; server calls need application restriction None or IP addresses."),
     ("ip, site or mobile application", "ip_or_app_restricted", "The key's application restriction (IP / Android / iOS) does not allow this server."),
-    ("not authorized to use this api", "api_not_enabled_or_not_allowed_for_key",
-     "Geocoding API is not enabled for the project, or the key's API restrictions do not list it."),
+    ("are blocked", "api_blocked_by_key_restrictions", "The key's API restrictions block this API: add Geocoding API to the key's allowed APIs."),
+    ("not authorized to use this service or api", "api_blocked_by_key_restrictions", "The key's API restrictions do not allow Geocoding API."),
+    ("api_key_service_blocked", "api_blocked_by_key_restrictions", "The key's API restrictions do not allow Geocoding API."),
+    ("legacy api", "legacy_api_not_enabled", "Google treats this as a legacy API that is not enabled for the project."),
+    ("not authorized to use this api", "api_not_enabled_on_project", "Geocoding API is not enabled on the key's Google Cloud project."),
+    ("is not activated", "api_not_enabled_on_project", "Geocoding API is not enabled on the key's Google Cloud project."),
+    ("not been used in project", "api_not_enabled_on_project", "Geocoding API is not enabled on the key's Google Cloud project."),
+    ("has not been enabled", "api_not_enabled_on_project", "Geocoding API is not enabled on the key's Google Cloud project."),
+    ("expired", "key_expired", "Google reports the key as expired."),
     ("api key is invalid", "invalid_key", "Google reports the key as invalid (wrong, deleted or truncated)."),
     ("api key not valid", "invalid_key", "Google reports the key as invalid (wrong, deleted or truncated)."),
+    ("missing a valid api key", "key_missing", "The request carried no usable key."),
 )
 
 
@@ -83,7 +93,31 @@ def classify_google_denial(message):
     for needle, code, hint in _DENIED_REASONS:
         if needle in low:
             return code, hint
-    return "unrecognised", "REQUEST_DENIED without a recognised reason; check the Geocoding API, billing and the key's restrictions in Google Cloud."
+    return "unrecognised", "REQUEST_DENIED with a message that is not in the known list; read message_excerpt, then check the Geocoding API, billing and the key's restrictions in Google Cloud."
+
+
+_SECRET_PATTERNS = (
+    (re.compile(r"AIza[0-9A-Za-z_\-]{10,}"), "<key>"),                                  # Google API key shape
+    (re.compile(r"(?i)\b(key|token|secret|signature)=\S+"), r"\1=<redacted>"),          # key=... parameters
+    (re.compile(r"https?://[^\s\"'<>]+"), lambda m: re.sub(r"[?#].*$", "", m.group(0)) + ("?<q>" if re.search(r"[?#]", m.group(0)) else "")),   # URLs: query/fragment dropped
+    (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"), "<ip>"),                                # IPv4
+    (re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])"), "<ip>"),             # IPv6
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "<email>"),
+    (re.compile(r"\b[A-Za-z0-9_\-]{32,}\b"), "<token>"),                                  # any other long opaque token
+    (re.compile(r"\b\d{9,}\b"), "<number>"),                                              # project numbers and the like
+)
+
+
+def redact(text, limit=200):
+    """A log-safe excerpt of text coming from a provider: the configured key itself, key-shaped tokens, key= parameters, URL queries,
+    IP addresses, e-mails, long opaque tokens and long numbers are removed; the rest is cut to `limit` characters."""
+    t = " ".join(str(text or "").split())
+    k = _google_key()
+    if k:
+        t = t.replace(k, "<key>")
+    for pat, rep in _SECRET_PATTERNS:
+        t = pat.sub(rep, t)
+    return t[:limit]
 
 
 _LOGGED = {}
@@ -136,7 +170,7 @@ def google_reverse(lat, lng, lang, timeout=8):
             if status == "REQUEST_DENIED":
                 reason, hint = classify_google_denial(data.get("error_message"))
                 _log_throttled(f"[GEO] Google Geocoding gave no answer: REQUEST_DENIED reason={reason} http={getattr(r, 'status_code', '?')} "
-                               f"message_present={bool(data.get('error_message'))} hint={hint}")
+                               f"message_present={bool(data.get('error_message'))} message_excerpt=\"{redact(data.get('error_message'))}\" hint={hint}")
             else:
                 _log_throttled(f"[GEO] Google Geocoding gave no answer: {status or 'no status'} http={getattr(r, 'status_code', '?')}")
             _cache_put(ck, {}, 60)
