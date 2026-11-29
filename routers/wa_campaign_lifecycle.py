@@ -88,6 +88,7 @@ def _detail(c):
             "snapshot": None if not snap else {**{k: v for k, v in snap.items() if k != "at"}, "at": _iso(snap.get("at"))},
             "schedule": None if not plan else {"mode": plan.get("mode"), "send_at": _iso(plan.get("send_at")),
                                                 "confirmed_by": _who(plan.get("confirmed_by")), "confirmed_at": _iso(plan.get("confirmed_at"))},
+            "run_config": M.run_config_view(c),
             "template_problems": M.template_problems(c), "created_by": _who(c.get("created_by")),
             "created_at": _iso(c.get("created_at")), "updated_by": _who(c.get("updated_by")), "updated_at": _iso(c.get("updated_at")),
             "executes_automatically": M.scheduler_status()[0]}
