@@ -520,19 +520,31 @@ def check_schedulable(campaign, confirm) -> None:
         raise CampaignError("template_not_ready", 409, "The template is not ready.", reasons=problems)
 
 
+def run_config_view(c) -> dict:
+    """The run mode actually SAVED on the campaign, for the dashboard: {"mode": "test"|"live", "set_at": iso|None}. A campaign with no
+    saved choice (or an unrecognised value) is plain TEST - the safe default. Nothing else of run_config (who set it) is exposed."""
+    rc = c.get("run_config") if isinstance(c.get("run_config"), dict) else {}
+    mode = rc.get("mode") if rc.get("mode") in ("test", "live") else "test"
+    at = rc.get("set_at") if mode == rc.get("mode") else None
+    return {"mode": mode, "set_at": at.isoformat() + "Z" if isinstance(at, datetime) else None}
+
+
 def schedule(campaign, send_at_utc, admin) -> dict:
+    # A new schedule ALWAYS starts in test mode: any earlier run_config (a LIVE confirmation given for an earlier schedule or an
+    # earlier audience) is dropped in the same atomic update, so live has to be confirmed again against the current snapshot.
     return _transition(campaign, SCHEDULED, admin, {"schedule": {"send_at": send_at_utc, "mode": "scheduled",
-                                                                 "confirmed_by": admin, "confirmed_at": datetime.utcnow()}})
+                                                                 "confirmed_by": admin, "confirmed_at": datetime.utcnow()}},
+                       extra_unset=["run_config"])
 
 
 def unschedule(campaign, admin) -> dict:
-    return _transition(campaign, READY, admin, extra_unset=["schedule"])
+    return _transition(campaign, READY, admin, extra_unset=["schedule", "run_config"])       # the LIVE confirmation does not survive
 
 
 def revert_to_draft(campaign, admin) -> dict:
     if campaign["status"] != READY:
         raise CampaignError("invalid_transition", 409, "Only a ready campaign can be reverted (unschedule a scheduled one first).")
-    out = _transition(campaign, DRAFT, admin, extra_unset=["snapshot", "schedule"])
+    out = _transition(campaign, DRAFT, admin, extra_unset=["snapshot", "schedule", "run_config"])
     drop_snapshot(campaign["_id"])
     return out
 

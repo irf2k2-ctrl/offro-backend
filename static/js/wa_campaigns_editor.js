@@ -231,10 +231,16 @@
           '<div class="wac-actions"><button type="button" class="btn-p" data-act="ed-schedule">Schedule campaign...</button>' : '<div class="wac-note">You need the Approve permission to schedule.</div><div class="wac-actions">') +
         (K.can('edit') ? '<button type="button" class="btn-o" data-act="ed-revert">Revert to draft</button><button type="button" class="btn-d" data-act="ed-cancel">Cancel campaign</button>' : '') + '</div></div>';
     } else if (c.status === 'scheduled') {
-      var sc = c.schedule || {}, mode = (c.run_config && c.run_config.mode) || 'test';
-      a = '<div class="wac-panel"><div class="wac-panel-title">Scheduled</div><dl class="wac-kv">' + h`<dt>Send at</dt><dd>${K.fmtDateTime(sc.send_at)} IST</dd><dt>Run mode</dt><dd>${raw(mode === 'live' ? '<span class="wac-pill warn">Live: every eligible recipient</span>' : '<span class="wac-pill">Test: allow-listed numbers only</span>')}</dd></dl>` +
-        '<div class="wac-hint">Test mode can only reach allow-listed test numbers. Live mode needs a separate explicit confirmation and the live-mode key on the server.</div><div class="wac-actions">' +
-        (K.can('approve') ? '<button type="button" class="btn-p" data-act="ed-runmode-test">Use test mode</button><button type="button" class="btn-d" data-act="ed-runmode-live">Switch to LIVE mode...</button>' : '') +
+      // The mode shown is ALWAYS the one saved on the server (c.run_config, from the campaign the server just returned), never a local guess.
+      var sc = c.schedule || {}, rc = c.run_config || {}, mode = rc.mode === 'live' || rc.mode === 'test' ? rc.mode : '';
+      var modeHtml = mode === 'live' ? '<span class="wac-pill warn" data-wac-mode="live"><b>LIVE MODE</b> &middot; LIVE: all eligible recipients</span>'
+        : mode === 'test' ? '<span class="wac-pill" data-wac-mode="test">Test: allow-listed numbers only</span>'
+        : '<span class="wac-pill bad" data-wac-mode="unknown">Run mode could not be read from the server. Reload this campaign.</span>';
+      a = '<div class="wac-panel">' + (mode === 'live' ? '<div class="wac-note bad" data-wac-live-banner="1"><b>LIVE MODE</b> - at the scheduled time this campaign will message every eligible recipient, not just test numbers.</div>' : '') +
+        '<div class="wac-panel-title">Scheduled</div><dl class="wac-kv">' + h`<dt>Send at</dt><dd>${K.fmtDateTime(sc.send_at)} IST</dd><dt>Run mode</dt><dd>${raw(modeHtml)}</dd>` +
+        (mode === 'live' && rc.set_at ? h`<dt>Live confirmed</dt><dd>${K.fmtDateTime(rc.set_at)} IST</dd>` : '') + '</dl>' +
+        '<div class="wac-hint">Test mode can only reach allow-listed test numbers. Live mode needs a separate explicit confirmation, and it is reset to test whenever the campaign is unscheduled, reverted to draft or scheduled again.</div><div class="wac-actions">' +
+        (K.can('approve') ? (mode === 'live' ? '<button type="button" class="btn-p" data-act="ed-runmode-test">Use test mode</button>' : '<button type="button" class="btn-d" data-act="ed-runmode-live">Switch to LIVE mode...</button>') : '') +
         (K.can('edit') ? '<button type="button" class="btn-o" data-act="ed-unschedule">Unschedule</button><button type="button" class="btn-d" data-act="ed-cancel">Cancel campaign</button>' : '') + '</div></div>';
     } else if (c.status === 'running' || c.status === 'paused') {
       a = '<div class="wac-note">This campaign is ' + h`${c.status}` + '. Manage it from "Run & report".</div>';
@@ -520,18 +526,20 @@
     var snap = E.c.snapshot || {};
     if (mode === 'test') {
       return K.busy(el, async function () {
-        try { E.c = await api(path('/run-config'), { method: 'POST', json: { mode: 'test' } }); K.toast('Run mode: test (allow-listed numbers only).', 'ok'); await refreshAfter(); }
+        try { await api(path('/run-config'), { method: 'POST', json: { mode: 'test' } }); K.toast('Run mode: test (allow-listed numbers only).', 'ok'); await refreshAfter(); }
         catch (e) { msg($('wac_ed_rmsg'), conflictText(e), 'error'); }
       });
     }
     var ok = await K.confirm({ title: 'Switch to LIVE mode?', confirmLabel: 'Enable live mode', danger: true, type: String(snap.eligible),
       checkbox: 'I understand that at the scheduled time this campaign will message every eligible recipient, not just test numbers.',
-      bodyHtml: h`<p>Live mode will send to <b>${num(snap.eligible)}</b> recipients. The server additionally requires the live-mode key, a non-Production environment and the sending kill switch; each recipient's consent is re-checked before each message.</p>` });
+      bodyHtml: h`<p>Live mode will send to <b>${num(snap.eligible)}</b> recipients. It only sends if all of these hold at that moment:</p>` +
+        '<ul class="wac-hint" style="margin:0 0 8px 16px"><li>you have confirmed live mode here, for this audience;</li><li>the server\'s live-sending key is on;</li><li>the sending kill switch is on;</li>' +
+        '<li>consent and eligibility are checked again before every message;</li><li>in Production, the server\'s Production worker permission is configured.</li></ul>' });
     if (!ok) return;
     K.busy(el, async function () {
       try {
-        E.c = await api(path('/run-config'), { method: 'POST', json: { mode: 'live', confirm: { acknowledge: true, mode: 'live', eligible_count: snap.eligible } } });
-        K.toast('Run mode: LIVE.', 'ok'); await refreshAfter();
+        await api(path('/run-config'), { method: 'POST', json: { mode: 'live', confirm: { acknowledge: true, mode: 'live', eligible_count: snap.eligible } } });
+        K.toast('Run mode: LIVE.', 'ok'); await refreshAfter();                 // redraws this screen from what the server saved
       } catch (e) { msg($('wac_ed_rmsg'), conflictText(e), 'error'); }
     });
   }

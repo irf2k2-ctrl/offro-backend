@@ -680,7 +680,7 @@ def _extract_address_components(place_data: dict):
 # Google Places API (New)
 # ---------------------------------------------------------------------------
 
-def _get_place_details(place_id: str):
+def _get_place_details(place_id: str, lang: str = "en"):
     """
     Get coordinates/name/address for a Google Place ID
     using Places API (New).
@@ -721,6 +721,7 @@ def _get_place_details(place_id: str):
             endpoint,
             params={
                 "key": GOOGLE_MAPS_API_KEY,
+                "languageCode": lang if lang in ("en", "ar") else "en",
             },
             timeout=HTTP_TIMEOUT,
             headers={
@@ -1188,6 +1189,7 @@ def _exact_coordinates(url: str):
 @router.get("/resolve-maps-link")
 def resolve_maps_link(
     url: str = Query(..., description="Google Maps URL"),
+    lang: str = Query("en", description="App language for the returned place details: en or ar"),
 ):
     """
     Resolve a Google Maps link to an EXACT location.
@@ -1202,6 +1204,8 @@ def resolve_maps_link(
     """
 
     url = url.strip()
+    from routers.public import normalize_geo_lang
+    lang = normalize_geo_lang(lang)
 
     if not url:
         raise HTTPException(status_code=400, detail="Google Maps link is required.")
@@ -1241,7 +1245,7 @@ def resolve_maps_link(
     # Places API gives its exact coordinates. (No name search, no Resolution
     # API: those can return a best-guess place.)
     if (lat is None or lng is None) and place_id and GOOGLE_MAPS_API_KEY:
-        details = _get_place_details(place_id)
+        details = _get_place_details(place_id, lang)
         if details:
             lat = details.get("lat")
             lng = details.get("lng")
@@ -1259,17 +1263,28 @@ def resolve_maps_link(
         raise HTTPException(status_code=422, detail=LOCATION_NOT_EXACT_MESSAGE)
 
     # City / state / area come ONLY from the verified coordinates.
+    country = ""
     if not (city and state and area):
         try:
             from routers.public import _nominatim_reverse
 
-            geo = _nominatim_reverse(lat, lng) or {}
+            geo = _nominatim_reverse(lat, lng, lang) or {}
+            country = geo.get("country", "") or ""
             state = state or geo.get("state", "")
             city = city or geo.get("city", "")
             area = area or geo.get("area", "")
             address = address or geo.get("address", "")
         except Exception as exc:
             print(f"[MAPS] Reverse geocode warning: {type(exc).__name__}")
+
+    # One language for every field: Places and Nominatim can each answer a field in the local language when they have no name in the
+    # requested one, so re-check the merged result (same coordinates, same language, fallback providers) before returning it.
+    try:
+        from services import geo_names
+        fixed = geo_names.complete_names({"state": state, "city": city, "area": area, "address": address}, lat, lng, lang)
+        state, city, area, address = fixed["state"], fixed["city"], fixed["area"], fixed["address"]
+    except Exception as exc:
+        print(f"[MAPS] Language completion warning: {type(exc).__name__}")
 
     print(f"[MAPS] Resolved exact location {lat}, {lng}")
 
@@ -1284,6 +1299,7 @@ def resolve_maps_link(
         "state": state,
         "city": city,
         "area": area,
+        "country": country,
         "url": resolved_url,
         "place_id": place_id or "",
     }

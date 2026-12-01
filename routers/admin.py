@@ -3,10 +3,14 @@ from fastapi import UploadFile, File, Form, APIRouter, HTTPException, Depends, R
 from fastapi.responses import JSONResponse
 from database import db
 from bson import ObjectId
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pymongo.errors import DuplicateKeyError
 import uuid, qrcode, io, base64
 import time as _time
+from services import default_images as _di          # country mapping for Default Images
+from utils import countries as _countries_mod
+from services import payment_country as _pcountry
+from services import dashboard_country as _dc        # Dashboard user country access (Stage 4)
 
 # In-memory cache for /stores list (15-second TTL)
 _store_cache = {"data": None, "ts": 0.0}
@@ -234,6 +238,107 @@ def _city_filter(a):
         return {"city": "____IMPOSSIBLE_CITY_NONE____"}
     return {"city": {"$in": cities}}
 
+def _scope(a, id_fields=("merchant_id",), phone_fields=()):
+    """Data scope of the current dashboard user: the existing city scope (unchanged) AND, for a country-restricted user, the
+    country of the record's owner account. No country on the user (every legacy user) / Super Admin = exactly _city_filter(a)."""
+    city = _city_filter(a)
+    iso = _dc.scope(a)
+    if not iso:
+        return city
+    ctry = _dc.owned_query(iso, id_fields, phone_fields)
+    return {"$and": [x for x in (city, ctry) if x]}
+
+
+def _country_only(a, id_fields=("merchant_id",), phone_fields=()):
+    """Country scope WITHOUT the city part - for collections that carry no city (orders, reviews ...). {} = unrestricted."""
+    iso = _dc.scope(a)
+    return _dc.owned_query(iso, id_fields, phone_fields) if iso else {}
+
+
+_REVIEW_REF = {   # review kind -> (reference collection, review field holding its id, owner id fields, owner phone fields)
+    "store":      ("stores", "store_id", ("merchant_id",), ("merchant_phone", "phone")),
+    "product":    ("merchant_products", "product_id", ("merchant_id",), ("merchant_phone",)),
+    "influencer": ("influencers", "influencer_id", ("account_id",), ("phone",)),
+}
+
+
+def _ids_in_country(a, kind):
+    """str ids of the stores / products / influencers of the admin's country (None = unrestricted)."""
+    if not _dc.scope(a):
+        return None
+    coll, _f, idf, phf = _REVIEW_REF[kind]
+    return {str(d["_id"]) for d in db[coll].find(_country_only(a, idf, phf), {"_id": 1})}
+
+
+def _guard_review(a, coll_name, review_id, kind):
+    """Country guard for a review id endpoint. Called BEFORE the endpoint's own try/except so the 404 is not rewritten.
+    A review that does not exist falls through to the endpoint's own 'not found' answer."""
+    if not _dc.scope(a):
+        return
+    try:
+        rv = db[coll_name].find_one({"_id": ObjectId(review_id)})
+    except Exception:
+        return
+    if not rv:
+        return
+    coll, fld, idf, phf = _REVIEW_REF[kind]
+    ref = None
+    try:
+        ref = db[coll].find_one({"_id": ObjectId(str(rv.get(fld) or ""))})
+    except Exception:
+        ref = None
+    _dc.require_record(a, ref, idf, phf)
+
+
+def _scan_counts(accts) -> dict:
+    """{account id (str): number of RECORDED successful QR scans}. A scan is one `redemptions` record (written by POST /user/redeem
+    only after every check passed), so failed / refused scans are never in it. Shown value = the larger of this and the account's
+    stored `scans` counter: the counter carries scans migrated from the old app and is now also incremented by /user/redeem, while
+    the records cover accounts whose counter lagged behind. Accounts with no scans show 0."""
+    ids = [str(x["_id"]) for x in accts]
+    out = {i: 0 for i in ids}
+    if ids:
+        for row in db.redemptions.aggregate([{"$match": {"user_id": {"$in": ids}}}, {"$group": {"_id": "$user_id", "n": {"$sum": 1}}}]):
+            out[str(row["_id"])] = int(row["n"])
+    return {str(x["_id"]): max(out.get(str(x["_id"]), 0), _int0(x.get("scans"))) for x in accts}
+
+
+def _int0(v) -> int:
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _guard_account(a, acct):
+    """404 when a country-restricted user asks for an account of another country (or one whose country cannot be told)."""
+    _dc.require_account(a, acct)
+
+
+def _guard_banner(a, bid):
+    """Country guard for the merchant-banner id endpoints (no-op for unrestricted users)."""
+    if not _dc.scope(a):
+        return
+    try:
+        b = db.merchant_banners.find_one({"_id": ObjectId(bid)})
+    except Exception:
+        b = None
+    if b is None:                                   # promo_sliders mirror of an approved banner: follow its source banner
+        try:
+            sl = db.promo_sliders.find_one({"_id": ObjectId(bid)})
+            if sl:
+                b = sl
+                if sl.get("source_banner_id"):
+                    b = db.merchant_banners.find_one({"_id": ObjectId(str(sl["source_banner_id"]))}) or sl
+        except Exception:
+            b = None
+    _dc.require_record(a, b, ("merchant_id",), ("merchant_phone",))
+
+
+def _guard_store(a, store):
+    _dc.require_record(a, store, ("merchant_id",), ("merchant_phone", "phone"))
+
+
 def _safe_date(v, field):
     """Return a date string WITHOUT corrupting 'DD Mon YYYY' format.
     Handles: ISO datetime (YYYY-MM-DDTHH:MM:SS), ISO date (YYYY-MM-DD),
@@ -337,16 +442,20 @@ ADMIN_CITY_AREAS = {
 }
 
 @router.get("/areas")
-def admin_get_areas(city: str = ""):
-    city_key = city.strip().lower()
-    if city_key in ADMIN_CITY_AREAS:
-        return {"areas": ADMIN_CITY_AREAS[city_key]}
-    for k, v in ADMIN_CITY_AREAS.items():
-        if city_key in k or k in city_key:
-            return {"areas": v}
-    # Fallback: distinct areas from DB
-    db_areas = db.stores.distinct("area", {"city": {"$regex": city_key, "$options": "i"}})
-    return {"areas": sorted([a for a in db_areas if a])}
+def admin_get_areas(city: str = "", country: str = None, a=Depends(get_current_admin)):
+    """Areas of a city for the dashboard's store / merchant forms. Needs a dashboard session AND view access to Stores, Accounts or
+    Cities. A country-restricted user only ever gets their own country's areas. Blank city -> []; see services/areas.py."""
+    from services import areas as _areas
+    from services.owner_country import requested_country as _rc
+    if a.get("role_name") != "Super Admin":
+        perms = a.get("permissions", {}) or {}
+        if not any((perms.get(m, {}) or {}).get("view") for m in ("Stores", "Accounts", "Cities")):
+            raise HTTPException(403, "Access denied: Missing view permission for Stores")
+    iso = _rc(country)
+    own = _dc.scope(a)
+    if own:                                                    # restricted user: only their own country, whatever was asked
+        iso = own if iso in (None, own) else "!invalid"
+    return {"areas": _areas.areas_for(city, ADMIN_CITY_AREAS, iso)}
 
 @router.post("/login")
 def admin_login(data: dict = None):
@@ -404,6 +513,12 @@ def add_category(data: dict, a=Depends(get_current_admin)):
         "sort_order": sort_order,
         "status": "active",
     }
+    if data.get("names"):
+        from services import category_names as _cn
+        try:
+            obj["names"] = _cn.clean(data.get("names"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     db.categories.insert_one(obj)
     return _category_list()
 
@@ -416,6 +531,12 @@ def update_category(name: str, data: dict, a=Depends(get_current_admin)):
     if "icon"       in data: upd["icon"]        = data["icon"]
     if "sort_order" in data: upd["sort_order"]  = int(data["sort_order"])
     if "status"     in data: upd["status"]      = data["status"]
+    if "names"      in data:
+        from services import category_names as _cn
+        try:
+            upd["names"] = _cn.clean(data["names"])
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     if upd:
         db.categories.update_one({"name": name}, {"$set": upd})
     return _category_list()
@@ -594,15 +715,31 @@ def update_terms(type: str, data: dict, a=Depends(get_current_admin)):
 @router.get("/merchants")
 def list_merchants(a=Depends(get_current_admin)):
     # DEPRECATED: Use /accounts?role=merchant instead. Kept for store creation dropdown.
+    _q = {"roles": "merchant"}
+    _iso = _dc.scope(a)
+    if _iso:
+        _q = {"$and": [_q, _dc.account_query(_iso)]}
     return [{"_id": str(m["_id"]), "name": m.get("name"), "phone": m.get("phone"),
              "city": m.get("city"), "area": m.get("area"), "status": m.get("status", "active"),
+             "country_iso": _iso_of(m),
              "store_count": db.stores.count_documents({"merchant_id": str(m["_id"])})}
-            for m in db.accounts.find({"roles": "merchant"})]
+            for m in db.accounts.find(_q)]
 
 @router.put("/merchants/{id}")
 def update_merchant(id: str, data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Merchants", "edit")
     upd = {f: data[f] for f in ["name","phone","city","area"] if data.get(f) is not None}
+    if _dc.scope(a):
+        try:
+            _guard_account(a, db.accounts.find_one({"_id": ObjectId(id)}))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(404, "Not found")
+        if "phone" in upd:                      # a phone change could move the account to another country
+            _new = _countries_mod.account_country({"phone": upd["phone"]})
+            if not _new or _new["iso"] != _dc.scope(a):
+                raise HTTPException(403, "That phone number belongs to a country outside your access")
     if upd:
         db.accounts.update_one({"_id": ObjectId(id)}, {"$set": upd})
         db.merchants.update_one({"_id": ObjectId(id)}, {"$set": upd})  # sync
@@ -613,6 +750,7 @@ def toggle_merchant(id: str, a=Depends(get_current_admin)):
     _check_perm(a, "Merchants", "edit")
     m = db.accounts.find_one({"_id": ObjectId(id)}) or db.merchants.find_one({"_id": ObjectId(id)})
     if not m: raise HTTPException(404, "Not found")
+    _guard_account(a, m)
     ns = "inactive" if m.get("status") == "active" else "active"
     db.accounts.update_one({"_id": ObjectId(id)}, {"$set": {"status": ns}})
     db.merchants.update_one({"_id": ObjectId(id)}, {"$set": {"status": ns}})  # sync
@@ -621,6 +759,13 @@ def toggle_merchant(id: str, a=Depends(get_current_admin)):
 @router.delete("/merchants/{id}")
 def delete_merchant(id: str, a=Depends(get_current_admin)):
     _check_perm(a, "Merchants", "delete")
+    if _dc.scope(a):
+        try:
+            _guard_account(a, db.accounts.find_one({"_id": ObjectId(id)}))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(404, "Not found")
     db.accounts.delete_one({"_id": ObjectId(id)})
     db.merchants.delete_one({"_id": ObjectId(id)})  # sync
     db.stores.delete_many({"merchant_id": id})
@@ -638,10 +783,21 @@ def _accounts_query(a, search: str = "", role: str = "", city: str = "") -> dict
     scope = _city_filter(a)
     if scope:
         clauses.append(scope)
+    _iso = _dc.scope(a)
+    if _iso:
+        clauses.append(_dc.account_query(_iso))
     search = (search or "").strip()
     if search:
         rx = {"$regex": _re.escape(search), "$options": "i"}
-        clauses.append({"$or": [{"name": rx}, {"phone": rx}]})
+        # Name or phone, plus COUNTRY: the term can be a country name ("india", min 3 letters, any part of the name) or an ISO code
+        # ("in", exact) of the one country master. It only widens what the SEARCH matches; the admin's own city and country scope
+        # clauses above stay ANDed, so a restricted user searching another country's name gets nothing.
+        _alts = [{"name": rx}, {"phone": rx}]
+        _t = search.lower()
+        for _c in _countries_mod.supported_countries():
+            if _c["iso"].lower() == _t or (len(_t) >= 3 and _t in _c["name"].lower()):
+                _alts.append(_dc.account_query(_c["iso"]))
+        clauses.append({"$or": _alts})
     if city:
         clauses.append({"city": city})
     if role == "merchant_only":
@@ -658,6 +814,38 @@ def _accounts_query(a, search: str = "", role: str = "", city: str = "") -> dict
     return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
 
+def _created_dt(v):
+    """Account creation timestamp -> naive UTC datetime, or None.
+
+    `created_at` is stored in two shapes: ISO strings (POST /user/register) and
+    datetime objects (merchant app).  Both are naive UTC.  Missing / unparseable
+    values (older records) return None instead of raising."""
+    if isinstance(v, datetime):
+        dt = v
+    elif isinstance(v, str) and v.strip():
+        txt = v.strip()
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(txt)
+        except ValueError:
+            try:
+                dt = datetime.strptime(txt[:10], "%Y-%m-%d")
+            except ValueError:
+                return None
+    else:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _created_iso(v) -> str:
+    """UTC ISO-8601 with a trailing Z (the dashboard renders it in IST), or ''."""
+    dt = _created_dt(v)
+    return dt.replace(microsecond=0).isoformat() + "Z" if dt else ""
+
+
 @router.get("/accounts")
 def list_accounts(
     a=Depends(get_current_admin),
@@ -666,6 +854,7 @@ def list_accounts(
     search: str = "",
     role: str = "",
     city: str = "",
+    sort: str = "",
 ):
     """Unified accounts view — single accounts collection. Bulletproof version.
 
@@ -686,18 +875,33 @@ def list_accounts(
             total = db.accounts.count_documents(query)
             pages = max(1, -(-total // page_size))
             page = min(max(1, int(page)), pages)
-            all_accounts = list(
-                db.accounts.find(query).sort("created_at", -1)
-                .skip((page - 1) * page_size).limit(page_size))
+            if sort in ("created_asc", "created_desc"):
+                # created_at is stored as both ISO strings and datetimes, which a
+                # database sort cannot order together.  Sort the matched ids in
+                # Python on the normalised timestamp (missing dates always last),
+                # then load only the requested page.
+                _rows = list(db.accounts.find(query, {"created_at": 1}))
+                _dated = [(r["_id"], _created_dt(r.get("created_at"))) for r in _rows]
+                _have = sorted((x for x in _dated if x[1] is not None),
+                               key=lambda x: (x[1], str(x[0])), reverse=(sort == "created_desc"))
+                _none = sorted((x for x in _dated if x[1] is None), key=lambda x: str(x[0]))
+                _ids = [x[0] for x in _have + _none][(page - 1) * page_size: page * page_size]
+                _by_id = {d["_id"]: d for d in db.accounts.find({"_id": {"$in": _ids}})}
+                all_accounts = [_by_id[i] for i in _ids if i in _by_id]
+            else:
+                all_accounts = list(
+                    db.accounts.find(query).sort("created_at", -1)
+                    .skip((page - 1) * page_size).limit(page_size))
             cities = sorted(
                 c for c in db.accounts.distinct("city", _accounts_query(a)) if c)
             meta = {"total": total, "page": page, "page_size": page_size,
                     "pages": pages, "cities": cities}
         else:
-            all_accounts = list(db.accounts.find({**_city_filter(a)}).sort("created_at", -1))
+            all_accounts = list(db.accounts.find(_accounts_query(a)).sort("created_at", -1))
     except Exception as e:
         raise HTTPException(500, f"DB fetch failed: {e}")
 
+    _scans = _scan_counts(all_accounts)
     for acct in all_accounts:
         try:
             phone   = str(acct.get("phone") or "")
@@ -754,23 +958,34 @@ def list_accounts(
                 if not eff_mid:
                     eff_mid = acct_id
 
+            # Country shown after the name: from the one country master (utils.phone.SUPPORTED_COUNTRIES) via utils.countries.
+            # Blank (never an error) when the account has none and its number does not tell.
+            try:
+                from utils import countries as _ctry
+                _cinfo = _ctry.account_country(acct) or {}
+            except Exception:
+                _cinfo = {}
             result.append({
                 "account_id":    acct_id,
                 "merchant_id":   eff_mid,
                 "user_id":       acct.get("user_id", acct_id),
                 "full_name":     str(acct.get("name") or ""),
                 "mobile_number": phone,
+                "country_iso":   _cinfo.get("iso", ""),
+                "country_name":  _cinfo.get("name", ""),
+                "country_flag":  _cinfo.get("flag", ""),
                 "city":          str(acct.get("city") or ""),
                 "roles":         roles,
                 "status":        str(acct.get("status") or "active"),
                 "total_points":  total_pts,
                 "visit_pts":     visit_pts,
                 "pool_pts":      pool_pts,
-                "scans":         int(acct.get("scans") or 0),
+                "scans":         _scans.get(str(acct["_id"]), 0),
                 "store_count":   store_count,
                 "product_count": product_count,
                 "banner_count":  banner_count,
                 "created_at":    str(acct.get("created_at", ""))[:10],
+                "created_at_iso": _created_iso(acct.get("created_at")),
             })
         except Exception as e:
             _errors.append({"id": str(acct.get("_id", "?")), "error": str(e)})
@@ -794,11 +1009,13 @@ def list_accounts(
 def accounts_debug(a=Depends(get_current_admin)):
     """Debug endpoint — returns raw info about why accounts may fail."""
     try:
-        count = db.accounts.count_documents({})
+        _iso = _dc.scope(a)
+        _q = _dc.account_query(_iso) if _iso else {}
+        count = db.accounts.count_documents(_q)
         sample = None
         err = None
         try:
-            raw = db.accounts.find_one()
+            raw = db.accounts.find_one(_q)
             if raw:
                 sample = {k: str(v)[:80] for k, v in raw.items() if k != '_id'}
                 sample['_id'] = str(raw['_id'])
@@ -823,7 +1040,8 @@ def fix_account_roles(a=Depends(get_current_admin)):
     """
     fixed = []
     skipped = 0
-    for acct in db.accounts.find():
+    _iso = _dc.scope(a)
+    for acct in db.accounts.find(_dc.account_query(_iso) if _iso else {}):
         acct_id = str(acct["_id"])
         phone   = acct.get("phone", "")
         mid     = acct.get("merchant_id", acct_id)
@@ -834,6 +1052,11 @@ def fix_account_roles(a=Depends(get_current_admin)):
             p = phone.strip().replace(" ", "").replace("-", "")
             last10 = p[-10:] if len(p) >= 10 else p
             phone_variants = list({p, last10, "+91" + last10, "91" + last10})
+            # Phase D: a valid NON-Indian number must not be cut to its last 10 digits (it could match an Indian store).
+            from utils import phone as _ph
+            _r = _ph.parse(p) if _ph.intl_enabled() else None
+            if _r is not None and _r.ok and _r.country != "IN":
+                phone_variants = list(set(_ph.account_lookup_keys(p) + [_ph.owner_key(p)]))
 
         parts = [{"merchant_id": mid}, {"merchant_id": acct_id}]
         if phone_variants:
@@ -880,6 +1103,7 @@ def get_account_detail(account_id: str, a=Depends(get_current_admin)):
         ]})
     if not acct:
         raise HTTPException(404, "Account not found")
+    _guard_account(a, acct)
 
     phone      = acct.get("phone", "")
     mid        = acct.get("merchant_id", "")
@@ -988,7 +1212,7 @@ def get_account_detail(account_id: str, a=Depends(get_current_admin)):
         "visit_pts":     visit_pts,
         "pool_pts":      pool_pts,
         "total_pts":     visit_pts + pool_pts,
-        "scans":         acct.get("scans", 0),
+        "scans":         _scan_counts([acct]).get(acct_id, 0),
         "store_count":   store_count,
         "banner_count":  banner_count,
         "voucher_count": voucher_count,
@@ -1004,6 +1228,12 @@ def toggle_account_status(account_id: str, data: dict, a=Depends(get_current_adm
     """Toggle account status in unified accounts collection."""
     from bson import ObjectId
     new_status = data.get("status", "active")
+    if _dc.scope(a):
+        try:
+            _acct = db.accounts.find_one({"_id": ObjectId(account_id)})
+        except Exception:
+            _acct = None
+        _guard_account(a, _acct)
     try:
         db.accounts.update_one(
             {"_id": ObjectId(account_id)},
@@ -1036,6 +1266,7 @@ def process_account_deletion(account_id: str, data: dict, a=Depends(get_current_
     acct = db.accounts.find_one({"_id": oid})
     if not acct:
         raise HTTPException(404, "Account not found")
+    _guard_account(a, acct)
     if acct.get("status") != "delete_requested":
         raise HTTPException(400, "Account does not have a pending deletion request")
 
@@ -1207,26 +1438,19 @@ def _fmt_store_fast(s, sub_map, deal_map, merchants):
 
     sub_plan   = sub.get("plan", "")
     raw_status = sub.get("status", "")
-    # Derive effective subscription status from end_date
-    if not sub:
+    # Derive effective subscription status from end_date (shared rule:
+    # services/store_status.py - valid through the end date, IST).
+    from services import store_status as _ss
+    if not sub or not _ss.counts(raw_status):
         sub_status = "unpaid"
     else:
-        try:
-            from datetime import timezone
-            ed = sub.get("end_date")
-            now_dt = datetime.utcnow()
-            if isinstance(ed, datetime):
-                sub_status = "active" if ed >= now_dt else "expired"
-            elif isinstance(ed, str) and ed:
-                from datetime import datetime as _dt
-                ed_parsed = _dt.fromisoformat(ed.replace("Z",""))
-                sub_status = "active" if ed_parsed >= now_dt else "expired"
-            elif raw_status in ("active", "paid"):
-                sub_status = "active"
-            else:
-                sub_status = "unpaid"
-        except Exception:
-            sub_status = raw_status or "unpaid"
+        _ed = _ss.parse_dt(sub.get("end_date"))
+        if _ed is not None:
+            sub_status = "expired" if _ss.is_expired(_ed) else "active"
+        elif raw_status in ("active", "paid"):
+            sub_status = "active"
+        else:
+            sub_status = "unpaid"
     sub_label  = f"{sub_plan} ({sub_status})" if sub_plan else ""
 
     # Format subscription end date for display
@@ -1244,9 +1468,15 @@ def _fmt_store_fast(s, sub_map, deal_map, merchants):
         sub_end_date = ""
 
     best_deal = max((d.get("discount", 0) for d in deals), default=0)
+    # Country: the store's own `country` when it has one, else the owner account's (phone-derived). Names/codes from the country master.
+    _ci = _countries_mod.country_info(str(s.get("country") or "").upper()) or _countries_mod.account_country(merchant)
 
     return {
         "_id":            sid,
+        "country_iso":    _ci["iso"] if _ci else "",
+        "country_name":   _ci["name"] if _ci else "",
+        "country_flag":   _ci["flag"] if _ci else "",
+        "country":        str(s.get("country") or ""),
         "store_name":     s.get("store_name", ""),
         "category":       s.get("category", ""),
         "city":           s.get("city", ""),
@@ -1279,8 +1509,8 @@ def _fmt_store_fast(s, sub_map, deal_map, merchants):
 @router.get("/stores")
 def list_stores(a=Depends(get_current_admin)):
     global _store_cache
-    city_f = _city_filter(a)
-    is_restricted = bool(city_f)  # True if user has city restrictions
+    city_f = _scope(a)
+    is_restricted = bool(city_f)  # True if user has city or country restrictions
     now_ts = _time.time()
     # Only use cache for unrestricted (Super Admin) users
     if not is_restricted and _store_cache["data"] is not None and (now_ts - _store_cache["ts"]) < _STORE_CACHE_TTL:
@@ -1306,11 +1536,16 @@ def list_stores(a=Depends(get_current_admin)):
     ).sort("created_at", -1))
     
     # Map: store_id → latest subscription (first match since sorted desc)
+    # Prefer the newest PAID subscription: an abandoned/failed renewal leaves a
+    # newer "pending" row whose future end_date must not make the store Active.
+    from services import store_status as _ss
     sub_map = {}
     for sub in all_subs:
         sid = sub.get("store_id", "")
-        if sid not in sub_map:
+        if _ss.counts(sub.get("status")) and sid not in sub_map:
             sub_map[sid] = sub
+    for sub in all_subs:
+        sub_map.setdefault(sub.get("store_id", ""), sub)
     
     # Batch load all active deals in ONE query
     all_deals = list(db.deals.find(
@@ -1329,7 +1564,7 @@ def list_stores(a=Depends(get_current_admin)):
         try: merch_obj_ids.append(ObjectId(mid))
         except: pass
     merchants = {}
-    for m in list(db.accounts.find({"_id": {"$in": merch_obj_ids}}, {"name": 1, "phone": 1})) or list(db.merchants.find({"_id": {"$in": merch_obj_ids}}, {"name": 1, "phone": 1})):
+    for m in list(db.accounts.find({"_id": {"$in": merch_obj_ids}}, {"name": 1, "phone": 1, "phone_country": 1})) or list(db.merchants.find({"_id": {"$in": merch_obj_ids}}, {"name": 1, "phone": 1, "phone_country": 1})):
         merchants[str(m["_id"])] = m
     
     result = [_fmt_store_fast(s, sub_map, deal_map, merchants) for s in stores]
@@ -1427,6 +1662,47 @@ def migrate_store_images(a=Depends(get_current_admin)):
         }
     }
 
+# ── Country <-> city rules for Stores and Influencers (the one City Master + country master; nothing is stored apart from `country`) ──
+def _country_input(a, value) -> str:
+    """ISO code of an explicitly chosen country: 400 when blank/unsupported, 403 outside a country-restricted dashboard user's country."""
+    from services import city_master as _cm
+    try:
+        iso = _cm.require_country(value)
+    except _cm.CityError as e:
+        raise HTTPException(400, e.message)
+    scope = _dc.scope(a)
+    if scope and scope != iso:
+        raise HTTPException(403, "Your account is limited to another country")
+    return iso
+
+
+def _check_city_country(city, iso, strict=True):
+    """Reject a city that does not belong to the country (City Master). `strict` False = the country was only derived, not chosen."""
+    from services import city_master as _cm
+    err = _cm.check_city_in_country(city, iso, strict)
+    if err:
+        raise HTTPException(400, err.message)
+
+
+def _iso_of(doc) -> str:
+    info = _countries_mod.account_country(doc or {})
+    return info["iso"] if info else ""
+
+
+@router.get("/country-options")
+def country_options(a=Depends(get_current_admin)):
+    """Supported countries (the one country master) for the Store / Influencer / Popup forms. A country-restricted user sees theirs only."""
+    scope = _dc.scope(a)
+    return [c for c in _countries_mod.supported_countries() if c and (not scope or c["iso"] == scope)]
+
+
+@router.get("/country-cities")
+def country_cities(country: str = "", a=Depends(get_current_admin)):
+    """Active cities of one country (English names) for the forms' City selects: [{id, name, state}]."""
+    from services import city_master as _cm
+    return _cm.country_cities(_country_input(a, country))
+
+
 @router.post("/stores")
 def create_store(data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Stores", "add")
@@ -1438,6 +1714,17 @@ def create_store(data: dict, a=Depends(get_current_admin)):
     try: merchant = db.accounts.find_one({"_id": ObjectId(mid)}) or db.merchants.find_one({"_id": ObjectId(mid)})
     except: raise HTTPException(400, "Invalid merchant_id")
     if not merchant: raise HTTPException(404, "Merchant not found")
+    _guard_account(a, merchant)
+    # Country: chosen in the form (validated, must match the owner's country when that is known) else the owner's. A city from
+    # another country is never saved. No `country` sent (older clients) = the previous behaviour, minus a clear cross-country city.
+    _explicit = str(data.get("country") or "").strip()
+    _owner = _iso_of(merchant)
+    _iso = _country_input(a, _explicit) if _explicit else _owner
+    if _explicit and _owner and _owner != _iso:
+        raise HTTPException(400, "The store's country must match its merchant's country (%s)." % _countries_mod.country_info(_owner)["name"])
+    _city_in = data.get("city") or merchant.get("city", "")
+    if _iso and _city_in:
+        _check_city_country(_city_in, _iso, strict=bool(_explicit))
 
     # Upload image to Cloudinary once; fall back to storing base64 in "image" if CDN not set
     _raw_img  = data.get("image","") or ""
@@ -1462,6 +1749,8 @@ def create_store(data: dict, a=Depends(get_current_admin)):
         "badge": data.get("badge", ""),
         "created_at": datetime.utcnow()
     }
+    if _explicit:
+        store["country"] = _iso
     result = db.stores.insert_one(store)
     sid = str(result.inserted_id)
     qr = generate_qr_base64(sid)
@@ -1471,7 +1760,7 @@ def create_store(data: dict, a=Depends(get_current_admin)):
 @router.get("/stores/slim")
 def get_stores_slim(a=Depends(get_current_admin)):
     """Lightweight store list for ratings — no images, no heavy data."""
-    stores = list(db.stores.find({**_city_filter(a)}, {
+    stores = list(db.stores.find(_scope(a), {
         "_id":1,"store_name":1,"category":1,"city":1,"area":1,
         "rating":1,"admin_rating":1,"user_rating":1,"rating_count":1,"status":1
     }))
@@ -1496,6 +1785,7 @@ def get_store_detail(id: str, a=Depends(get_current_admin)):
     except Exception:
         raise HTTPException(404, "Not found")
     if not s: raise HTTPException(404, "Not found")
+    _guard_store(a, s)
     return {
         "_id":            str(s["_id"]),
         "store_name":     s.get("store_name", ""),
@@ -1525,6 +1815,7 @@ def get_store_qr(id: str, a=Depends(get_current_admin)):
         store = db.stores.find_one({"_id": ObjectId(id)})
         if not store:
             raise HTTPException(404, "Store not found")
+        _guard_store(a, store)
         qr = store.get("qr_code", "")
         # Generate if missing
         if not qr:
@@ -1543,7 +1834,34 @@ def update_store(id: str, data: dict, a=Depends(get_current_admin)):
     """Update any store field — used by admin dashboard Edit Store form."""
     store = db.stores.find_one({"_id": ObjectId(id)})
     if not store: raise HTTPException(404, "Not found")
+    _guard_store(a, store)
+    if data.get("merchant_id") and str(data["merchant_id"]).strip() and _dc.scope(a):   # cannot hand a store to another country's merchant
+        _dc.require_account(a, _dc._account_by_key(str(data["merchant_id"]).strip()))
     upd = {f: data[f] for f in ["store_name","category","city","state","area","address","phone","lat","lng","about"] if data.get(f) is not None}
+    # Country / city rules - checked only when the country or the city is actually being changed, so unrelated edits and status
+    # toggles on existing records keep working. A changed country needs a city of that country (and a merchant of that country).
+    _new_mid = str(data.get("merchant_id") or "").strip()
+
+    def _owner_of(key):
+        try:
+            return (db.accounts.find_one({"_id": ObjectId(key)}) or db.merchants.find_one({"_id": ObjectId(key)})) if key else None
+        except Exception:
+            return None
+    _owner = _iso_of(_owner_of(_new_mid or str(store.get("merchant_id") or "")))
+    _cur = str(store.get("country") or "").upper() or _iso_of(_owner_of(str(store.get("merchant_id") or "")))
+    _explicit = str(data.get("country") or "").strip()
+    _iso = _country_input(a, _explicit) if _explicit else (str(store.get("country") or "").upper() or _owner)
+    _city_changed = data.get("city") is not None and str(data["city"]).strip() != str(store.get("city") or "").strip()
+    _country_changed = bool(_explicit) and _iso != _cur
+    if _explicit and _owner and _owner != _iso:
+        raise HTTPException(400, "The store's country must match its merchant's country (%s). Choose a merchant of %s to move it." % (
+            _countries_mod.country_info(_owner)["name"], _countries_mod.country_info(_iso)["name"]))
+    if _new_mid and not _explicit and store.get("country") and _owner and _owner != str(store["country"]).upper():
+        raise HTTPException(400, "This store belongs to another country than that merchant; set the store's country as well.")
+    if _iso and (_city_changed or _country_changed):
+        _check_city_country(data["city"] if data.get("city") is not None else store.get("city"), _iso, strict=bool(_explicit))
+    if _explicit:
+        upd["country"] = _iso
     if "points_per_scan" in data and data["points_per_scan"] is not None:
         upd["points_per_scan"] = int(data["points_per_scan"])
     if "visit_points" in data and data["visit_points"] is not None:
@@ -1620,12 +1938,37 @@ def _newest_store_subscription(store_id: str):
     return db.subscriptions.find_one({"store_id": {"$in": ids}}, sort=[("created_at", -1)])
 
 
+def _store_owner_ctx(store: dict, prev: dict = None):
+    """Country context of the store's owner (None for India / legacy accounts: the existing India renewal, unchanged). For an international
+    owner: that country's own plans, currency and tax - 409 with a clear message when they are not configured. Never India's values."""
+    from services import country_context as _cc
+    mid = str((store or {}).get("merchant_id") or (prev or {}).get("merchant_id") or "").strip()
+    if not mid:
+        return None
+    acct = db.accounts.find_one({"merchant_id": mid})
+    if not acct:
+        try:
+            acct = db.merchants.find_one({"_id": ObjectId(mid)})
+        except Exception:
+            acct = None
+    return _cc.resolve_for_admin(acct) if acct else None
+
+
+def _country_plan_price(ctx: dict, plan: str):
+    for p in ctx["prices"]["store_plans"]:
+        if p["id"] == plan and p["configured"] and p["active"]:
+            return float(p["price"])
+    return None
+
+
 def _renewal_store(a, id):
     try:
         oid = ObjectId(id)
     except Exception:
         raise HTTPException(404, "Store not found")
     store = db.stores.find_one({"_id": oid, **_city_filter(a)})
+    if store:
+        _guard_store(a, store)
     if not store:
         raise HTTPException(404, "Store not found")
     return store
@@ -1659,13 +2002,25 @@ def store_renewal_info(id: str, a=Depends(get_current_admin)):
         days = 30
     end = start + timedelta(days=days)
 
+    from services import country_context as _cc
+    ctx = _store_owner_ctx(store, prev)
     pricing = db.pricing.find_one({}) or {}
     price = prev.get("price", prev.get("amount", prev.get("base_price", 0))) or 0
     gst_pct = prev.get("gst_percent")
     if gst_pct is None:
         gst_pct = pricing.get("gst_percent", 18)
+    price_note = ""
+    if ctx:
+        # International store: the renewal is priced from THAT country's plans and tax (the previous subscription's amount is not reused,
+        # and India's GST is never applied). A plan with no configured price is left blank for the admin to enter.
+        gst_pct = ctx["tax_percent"]
+        cp = _country_plan_price(ctx, plan)
+        price = cp if cp is not None else None
+        if cp is None:
+            price_note = f"No {plan or 'plan'} price is configured for {ctx['name']}. Enter the amount received."
     pay_mode = prev.get("pay_mode") if prev.get("pay_mode") in _RENEW_PAY_MODES else "cash"
     return {
+        **_cc.labels(ctx), "price_note": price_note,
         "store_id": id,
         "store_name": store.get("store_name", ""),
         "subscription_id": str(prev["_id"]),
@@ -1703,9 +2058,19 @@ def renew_store_subscription(id: str, data: dict, a=Depends(get_current_admin)):
     if end_dt < datetime.utcnow():
         raise HTTPException(400, "End date must be in the future, otherwise the subscription would still be expired.")
 
+    from services import country_context as _cc
+    ctx = _store_owner_ctx(store, prev)
+    plan = str(data.get("plan") or prev.get("plan") or "custom").strip() or "custom"
     try:
-        price = round(float(data.get("amount") or 0), 2)
-        gst_pct = float(data.get("gst_percent") if data.get("gst_percent") not in (None, "") else 0)
+        _raw_amt = data.get("amount")
+        if ctx and _raw_amt in (None, "") and str(data.get("pay_mode") or "").strip().lower() != "free":
+            _cp = _country_plan_price(ctx, plan)          # no amount typed: the country's own plan price, else refuse (never India's)
+            if _cp is None:
+                raise HTTPException(409, f"No {plan} price is configured for {ctx['name']}. Enter the amount received.")
+            _raw_amt = _cp
+        price = round(float(_raw_amt or 0), 2)
+        # An international store is always taxed at ITS country's configured rate (a rate sent by the form is ignored).
+        gst_pct = ctx["tax_percent"] if ctx else float(data.get("gst_percent") if data.get("gst_percent") not in (None, "") else 0)
     except (TypeError, ValueError):
         raise HTTPException(400, "Amount and GST % must be numbers.")
     if price < 0 or not (0 <= gst_pct <= 100):
@@ -1713,7 +2078,6 @@ def renew_store_subscription(id: str, data: dict, a=Depends(get_current_admin)):
     pay_mode = str(data.get("pay_mode") or "cash").strip().lower()
     if pay_mode not in _RENEW_PAY_MODES:
         raise HTTPException(400, "Invalid payment mode.")
-    plan = str(data.get("plan") or prev.get("plan") or "custom").strip() or "custom"
     pay_ref = str(data.get("payment_ref") or "").strip()[:200]
 
     # Guard against an accidental double submit of the same renewal.
@@ -1752,6 +2116,7 @@ def renew_store_subscription(id: str, data: dict, a=Depends(get_current_admin)):
         "renewal":         True,
         "renewal_of":      str(prev["_id"]),
         "renewed_by":      admin_name,
+        **_cc.labels(ctx),
     }
     if is_free:
         sub_doc["free_activation"] = True
@@ -1795,10 +2160,12 @@ def renew_store_subscription(id: str, data: dict, a=Depends(get_current_admin)):
             "discount_amount": 0,
             "final_amount":    0 if is_free else price,
             "gst":             gst_amt,
+            **({"gst_percent": gst_pct} if ctx else {}),       # India's invoice document is unchanged
             "total":           total,
             "from_date":       from_dt,
             "end_date":        end_dt,
             "created_at":      now,
+            **_cc.labels(ctx),
         })
     except Exception as e:
         print(f"[RENEW] invoice insert failed (subscription saved): {e}")
@@ -1833,6 +2200,13 @@ def set_store_rating(id: str, data: dict, a=Depends(get_current_admin)):
     rating = float(data.get("admin_rating", 0))
     if not (0 <= rating <= 5):
         raise HTTPException(400, "Rating must be between 0 and 5")
+    if _dc.scope(a):
+        try:
+            _guard_store(a, db.stores.find_one({"_id": ObjectId(id)}))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(404, "Not found")
     db.stores.update_one(
         {"_id": ObjectId(id)},
         {"$set": {"admin_rating": rating, "rating": rating}}
@@ -1849,6 +2223,9 @@ def list_reviews(store_id: str = "", a=Depends(get_current_admin)):
     query = {}
     if store_id:
         query["store_id"] = store_id
+    _ok = _ids_in_country(a, "store")
+    if _ok is not None:
+        query = {"$and": [query, {"store_id": {"$in": sorted(_ok)}}]}
     result = []
     for r in db.reviews.find(query).sort("created_at", -1).limit(500):
         store_name = ""
@@ -1876,6 +2253,7 @@ def list_reviews(store_id: str = "", a=Depends(get_current_admin)):
 def set_review_visibility(review_id: str, body: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Reports", "edit")
     """Toggle a store review's visibility in the app."""
+    _guard_review(a, "reviews", review_id, "store")
     try:
         visible = bool(body.get("visible", True))
         result = db.reviews.update_one(
@@ -1892,6 +2270,7 @@ def set_review_visibility(review_id: str, body: dict, a=Depends(get_current_admi
 def delete_review(review_id: str, a=Depends(get_current_admin)):
     _check_perm(a, "Reports", "delete")
     """Delete an inappropriate review and recalculate store rating."""
+    _guard_review(a, "reviews", review_id, "store")
     try:
         r = db.reviews.find_one({"_id": ObjectId(review_id)})
         if not r:
@@ -1917,6 +2296,13 @@ def delete_review(review_id: str, a=Depends(get_current_admin)):
 def approve_store(id: str, a=Depends(get_current_admin)):
     _check_perm(a, "Stores", "approve")
     global _store_cache; _store_cache["data"] = None
+    if _dc.scope(a):
+        try:
+            _guard_store(a, db.stores.find_one({"_id": ObjectId(id)}))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(404, "Not found")
     db.stores.update_one({"_id": ObjectId(id)}, {"$set": {"status": "active"}})
     return {"message": "Store approved and live"}
 
@@ -1926,6 +2312,7 @@ def toggle_store(id: str, a=Depends(get_current_admin)):
     global _store_cache; _store_cache["data"] = None
     s = db.stores.find_one({"_id": ObjectId(id)})
     if not s: raise HTTPException(404, "Not found")
+    _guard_store(a, s)
     ns = "inactive" if s.get("status") == "active" else "active"
     db.stores.update_one({"_id": ObjectId(id)}, {"$set": {"status": ns}})
     return {"status": ns}
@@ -1937,6 +2324,13 @@ def delete_store(id: str, a=Depends(get_current_admin)):
     # Soft delete: marks store instead of hard-removing.
     # Prevents phantom duplicates (waiting_approval siblings) re-appearing after delete.
     ts = datetime.utcnow().isoformat()
+    if _dc.scope(a):
+        try:
+            _guard_store(a, db.stores.find_one({"_id": ObjectId(id)}))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(404, "Not found")
     db.stores.update_one(
         {"_id": ObjectId(id)},
         {"$set": {"status": "deleted", "is_deleted": True, "deleted_at": ts}}
@@ -1950,7 +2344,8 @@ def list_users(a=Depends(get_current_admin)):
     # DEPRECATED: Use /accounts instead. Returns from accounts collection.
     result = []
     cols = db.list_collection_names()
-    for u in db.accounts.find():
+    _iso = _dc.scope(a)
+    for u in db.accounts.find(_dc.account_query(_iso) if _iso else {}):
         uid = str(u["_id"])
         result.append({
             "_id": uid, "name": u.get("name"), "phone": u.get("phone"),
@@ -1968,6 +2363,7 @@ def list_users(a=Depends(get_current_admin)):
 def user_history(id: str, a=Depends(get_current_admin)):
     u = db.accounts.find_one({"_id": ObjectId(id)}) or db.users.find_one({"_id": ObjectId(id)})
     if not u: raise HTTPException(404, "Not found")
+    _guard_account(a, u)
     cols = db.list_collection_names()
     history = []
     if "redemptions" in cols:
@@ -1992,6 +2388,7 @@ def adjust_points(id: str, data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Users", "edit")
     u = db.accounts.find_one({"_id": ObjectId(id)}) or db.users.find_one({"_id": ObjectId(id)})
     if not u: raise HTTPException(404, "Not found")
+    _guard_account(a, u)
     t = data.get("type","credit"); pts = int(data.get("points",0))
     if pts <= 0: raise HTTPException(400, "Points must be > 0")
     vp = u.get("visit_points",0); pp = u.get("pool_points",0)
@@ -2013,30 +2410,40 @@ def adjust_points(id: str, data: dict, a=Depends(get_current_admin)):
 @router.get("/stats")
 def admin_stats(a=Depends(get_current_admin)):
     cols = db.list_collection_names()
-    total_accounts  = db.accounts.count_documents({})
-    total_merchants = db.accounts.count_documents({"roles": "merchant"})
+    _iso = _dc.scope(a)
+    _aq = _dc.account_query(_iso) if _iso else {}
+    def _and(q):
+        return {"$and": [q, _aq]} if _aq else q
+    total_accounts  = db.accounts.count_documents(_aq)
+    total_merchants = db.accounts.count_documents(_and({"roles": "merchant"}))
     # App Users = accounts that are NOT merchants (pure user accounts)
-    app_users = db.accounts.count_documents({"roles": {"$not": {"$elemMatch": {"$eq": "merchant"}}}})
+    app_users = db.accounts.count_documents(_and({"roles": {"$not": {"$elemMatch": {"$eq": "merchant"}}}}))
     # Fallback: also check 'users' collection if app_users is 0 and it exists
-    if app_users == 0 and "users" in cols:
+    if app_users == 0 and "users" in cols and not _iso:
         app_users = db.users.count_documents({})
+    _sq = _scope(a) if _iso else {}
+    def _sand(q):
+        return {"$and": [q, _sq]} if _sq else q
     return {
         "total_accounts":  total_accounts,
         "total_users":     total_accounts,
         "app_users":       app_users,
         "total_merchants": total_merchants,
-        "active_merchants": db.accounts.count_documents({"roles": "merchant", "status": "active"}),
-        "total_stores":    db.stores.count_documents({"is_deleted": {"$ne": True}, "status": {"$ne": "deleted"}}),
-        "waiting_approval": db.stores.count_documents({"status": "waiting_approval"}),
-        "total_deals":     db.deals.count_documents({}) if "deals" in cols else 0,
+        "active_merchants": db.accounts.count_documents(_and({"roles": "merchant", "status": "active"})),
+        "total_stores":    db.stores.count_documents(_sand({"is_deleted": {"$ne": True}, "status": {"$ne": "deleted"}})),
+        "waiting_approval": db.stores.count_documents(_sand({"status": "waiting_approval"})),
+        "total_deals":     (db.deals.count_documents(_sand({}) if _iso else {}) if "deals" in cols else 0),
     }
 
 # ===================== SUBSCRIPTIONS (Admin view) =====================
 
 @router.get("/subscriptions")
-def list_subscriptions(a=Depends(get_current_admin)):
+def list_subscriptions(country: str = "", a=Depends(get_current_admin)):
+    _check_perm(a, "Payments", "view")
+    _pc_want = _pcountry.parse_filter(country)
+    _pcs = _pcountry.PaymentCountries()
     result = []
-    for s in db.subscriptions.find({**_city_filter(a)}).sort("created_at", -1):
+    for s in db.subscriptions.find(_scope(a, ("merchant_id",), ("merchant_phone",))).sort("created_at", -1):
         fd = s.get("from_date"); ed = s.get("end_date")
         if s.get("entity_type") == "influencer":
             # Influencer pending orders have no merchant_id/store_id at all —
@@ -2066,6 +2473,7 @@ def list_subscriptions(a=Depends(get_current_admin)):
                 "from_date":      fd.strftime("%d %b %Y") if isinstance(fd, datetime) else str(fd or ""),
                 "end_date":       ed.strftime("%d %b %Y") if isinstance(ed, datetime) else str(ed or ""),
                 "created_at":     (s["created_at"] + __import__("datetime").timedelta(hours=5,minutes=30)).strftime("%d %b %Y, %I:%M %p") if s.get("created_at") else "",
+                **_pcs.fields(s, (infl or {}).get("account_id") and [infl.get("account_id")] or [], [(infl or {}).get("phone")]),
             })
             continue
         merchant = None
@@ -2087,17 +2495,21 @@ def list_subscriptions(a=Depends(get_current_admin)):
             "from_date":      fd.strftime("%d %b %Y") if isinstance(fd, datetime) else str(fd or ""),
             "end_date":       ed.strftime("%d %b %Y") if isinstance(ed, datetime) else str(ed or ""),
             "created_at":     (s["created_at"] + __import__("datetime").timedelta(hours=5,minutes=30)).strftime("%d %b %Y, %I:%M %p") if s.get("created_at") else "",
+            **_pcs.fields(s, [s.get("merchant_id")], [merchant.get("phone") if merchant else None]),
         })
-    return result
+    return [r for r in result if _pcountry.keep(r, _pc_want)]
 
 
 # ===================== MERCHANT PAYMENT TRANSACTIONS =====================
 
 @router.get("/merchant-transactions")
-def list_merchant_transactions(a=Depends(get_current_admin)):
+def list_merchant_transactions(country: str = "", a=Depends(get_current_admin)):
     """All payment transactions made by merchants (subscriptions + invoices)."""
+    _check_perm(a, "Payments", "view")
+    _pc_want = _pcountry.parse_filter(country)
+    _pcs = _pcountry.PaymentCountries()
     result = []
-    for inv in db.invoices.find({**_city_filter(a)}).sort("created_at", -1):
+    for inv in db.invoices.find(_scope(a, ("merchant_id",), ("merchant_phone",))).sort("created_at", -1):
         fd = inv.get("from_date"); ed = inv.get("end_date")
         result.append({
             "invoice_no":    inv.get("invoice_no", ""),
@@ -2112,8 +2524,9 @@ def list_merchant_transactions(a=Depends(get_current_admin)):
             "from_date":     fd.strftime("%d %b %Y") if isinstance(fd, datetime) else str(fd or ""),
             "end_date":      ed.strftime("%d %b %Y") if isinstance(ed, datetime) else str(ed or ""),
             "created_at":    (inv["created_at"] + timedelta(hours=5,minutes=30)).strftime("%d %b %Y, %I:%M %p") if inv.get("created_at") else "",
+            **_pcs.fields(inv, [inv.get("merchant_id"), inv.get("account_id")], [inv.get("merchant_phone")]),
         })
-    return result
+    return [r for r in result if _pcountry.keep(r, _pc_want)]
 
 # ===================== POLICY MANAGEMENT =====================
 
@@ -2284,6 +2697,7 @@ def _influencer_row(d):
     """Admin-facing influencer representation. Phone is intentionally
     included here (admin-only view) but this shape must never be reused
     for a public/merchant-facing endpoint."""
+    _ci = _countries_mod.country_info(str(d.get("country") or "").upper()) or _countries_mod.account_country({"phone": str(d.get("phone") or "")})
     return {
         "_id":          str(d["_id"]),
         "name":         d.get("name", ""),
@@ -2297,6 +2711,11 @@ def _influencer_row(d):
         "review_count": d.get("review_count", 0),
         "status":       d.get("status", "active"),
         "phone":        d.get("phone", ""),
+        # Country: the profile's own `country` when it has one, else the one its phone number belongs to (country master; never from the city).
+        "country":      str(d.get("country") or ""),
+        "country_iso":  (_ci or {}).get("iso", ""),
+        "country_name": (_ci or {}).get("name", ""),
+        "country_flag": (_ci or {}).get("flag", ""),
         "created_at":   d["created_at"].strftime("%d %b %Y") if d.get("created_at") else "",
         "updated_at":   d["updated_at"].strftime("%d %b %Y") if d.get("updated_at") else "",
         # Influencer subscription/publish feature: absent on every record
@@ -2386,7 +2805,7 @@ def _resolve_influencer_photo(raw: str, existing_url: str = "") -> str:
 
 @router.get("/influencers")
 def list_influencers(a=Depends(get_current_admin)):
-    query = _city_filter(a)
+    query = _scope(a, ("account_id",), ("phone",))
     docs = list(db.influencers.find(query).sort("created_at", -1))
     return [_influencer_row(d) for d in docs]
 
@@ -2410,6 +2829,15 @@ def create_influencer(body: dict, a=Depends(get_current_admin)):
     city = (body.get("city", "") or "").strip()
     if not city:
         raise HTTPException(400, "City is required")
+    # Country: chosen in the form -> the city must belong to it (City Master) and the phone, when it carries a calling code, must be
+    # of that country. Not sent (older clients) = unchanged behaviour, except a city that clearly belongs to another country.
+    _explicit = str(body.get("country") or "").strip()
+    _pci = _countries_mod.account_country({"phone": (body.get("phone", "") or "").strip()})
+    _iso = _country_input(a, _explicit) if _explicit else (_pci["iso"] if _pci else "")
+    if _explicit and str(body.get("phone", "") or "").strip().startswith("+") and _pci and _pci["iso"] != _iso:
+        raise HTTPException(400, "The phone number's country must match the influencer's country (%s)." % _countries_mod.country_info(_iso)["name"])
+    if _iso:
+        _check_city_country(city, _iso, strict=bool(_explicit))
     category_str, categories_list = _normalize_influencer_categories(body.get("categories"), body.get("category", ""))
     status = str(body.get("status", "active")).strip().lower()
     if status not in ("active", "inactive"):
@@ -2432,6 +2860,10 @@ def create_influencer(body: dict, a=Depends(get_current_admin)):
     # long enough to absorb a rapid double-click, far too short to ever
     # block two genuinely different admins legitimately adding two
     # different influencers who simply happen to share a name and city.
+    if _dc.scope(a):                                # the influencer's phone decides its country
+        _ci = _countries_mod.account_country({"phone": (body.get("phone", "") or "").strip()})
+        if not _ci or _ci["iso"] != _dc.scope(a):
+            raise HTTPException(403, "The phone number must belong to your country")
     _dedup_window_start = now - timedelta(seconds=10)
     _recent_dup = db.influencers.find_one({
         "name": {"$regex": f"^{name}$", "$options": "i"},
@@ -2456,6 +2888,8 @@ def create_influencer(body: dict, a=Depends(get_current_admin)):
         "created_at": now,
         "updated_at": now,
     }
+    if _explicit:
+        doc["country"] = _iso
     res = db.influencers.insert_one(doc)
     return {"ok": True, "_id": str(res.inserted_id)}
 
@@ -2469,6 +2903,7 @@ def update_influencer(influencer_id: str, body: dict, a=Depends(get_current_admi
     existing = db.influencers.find_one({"_id": oid})
     if not existing:
         raise HTTPException(404, "Influencer not found")
+    _dc.require_record(a, existing, ("account_id",), ("phone",))
     is_super_admin = a.get("role_name") == "Super Admin"
     assigned = a.get("assigned_cities", [])
     if not is_super_admin:
@@ -2520,6 +2955,21 @@ def update_influencer(influencer_id: str, body: dict, a=Depends(get_current_admi
         }
     if "photo_url" in body:
         update["photo_url"] = _resolve_influencer_photo(body["photo_url"], existing.get("photo_url", ""))
+    # Country / city rules - only when the country or the city is being changed (a status toggle or a name edit on an existing record
+    # is never blocked); a changed country needs a city of that country, and nothing is reassigned silently.
+    _explicit = str(body.get("country") or "").strip()
+    _cur = str(existing.get("country") or "").upper() or (_countries_mod.account_country({"phone": str(existing.get("phone") or "")}) or {}).get("iso", "")
+    _iso = _country_input(a, _explicit) if _explicit else (str(existing.get("country") or "").upper() or _cur)
+    _city_changed = "city" in body and update.get("city") != str(existing.get("city") or "").strip()
+    _country_changed = bool(_explicit) and _iso != _cur
+    if _explicit:
+        _ph = str(update.get("phone", existing.get("phone", "")) or "").strip()
+        _pci = _countries_mod.account_country({"phone": _ph}) if _ph.startswith("+") else None
+        if _pci and _pci["iso"] != _iso:
+            raise HTTPException(400, "The phone number's country must match the influencer's country (%s)." % _countries_mod.country_info(_iso)["name"])
+        update["country"] = _iso
+    if _iso and (_city_changed or _country_changed):
+        _check_city_country(update.get("city", existing.get("city", "")), _iso, strict=bool(_explicit))
     if not update:
         raise HTTPException(400, "Nothing to update")
     update["updated_at"] = datetime.utcnow()
@@ -2536,6 +2986,7 @@ def delete_influencer(influencer_id: str, a=Depends(get_current_admin)):
     existing = db.influencers.find_one({"_id": oid})
     if not existing:
         raise HTTPException(404, "Influencer not found")
+    _dc.require_record(a, existing, ("account_id",), ("phone",))
     if a.get("role_name") != "Super Admin":
         assigned = a.get("assigned_cities", [])
         if "*" not in assigned and existing.get("city") not in assigned:
@@ -2601,10 +3052,54 @@ def save_review_visibility(body: dict, a=Depends(get_current_admin)):
 
 # ===================== GIFT VOUCHER / WITHDRAW REQUESTS =====================
 
+# ── gift voucher requests: per-request currency / partners (Pricing & Plans -> Reward Redemption Points) ─────────────────────
+_INDIA_VOUCHER_PARTNERS = ["Amazon", "Flipkart"]
+
+
+def _wd_points(r) -> int:
+    try:
+        return int(r.get("points", r.get("amount", 200)))
+    except (TypeError, ValueError):
+        return 200
+
+
+def _wd_currency(r) -> tuple:
+    """(code, symbol) stored with the request. Requests made before per-country rewards carry none: they were all rupees."""
+    code = str(r.get("currency_code") or "INR").strip().upper() or "INR"
+    sym = str(r.get("currency_symbol") or ("₹" if code == "INR" else code))
+    return code, sym
+
+
+def _wd_value(r) -> float:
+    """The voucher value stored with the request (points x the conversion rate of ITS country at the time). A legacy request without
+    one was always points / 10 in rupees."""
+    v = r.get("voucher_value")
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    return round(_wd_points(r) / 10, 2)
+
+
+def _wd_money(r) -> str:
+    """"₹20" for rupees, "SAR 5" for any other currency - never a rupee sign on a non-INR request."""
+    code, sym = _wd_currency(r)
+    n = _wd_value(r)
+    num = str(int(n)) if n == int(n) else ("%.2f" % n).rstrip("0").rstrip(".")
+    return f"{sym}{num}" if code == "INR" else f"{code} {num}"
+
+
+def _wd_partner_options(r) -> list:
+    """The voucher providers the Fulfill dialog offers for THIS request: the partner names stored with it (its country's settings).
+    Rupee requests without any keep India's Amazon / Flipkart; another country without partner names gets none (the admin types one)."""
+    partners = [str(x).strip() for x in (r.get("voucher_partners") or []) if str(x).strip()]
+    if partners:
+        return partners
+    return list(_INDIA_VOUCHER_PARTNERS) if _wd_currency(r)[0] == "INR" else []
+
+
 @router.get("/withdraw-requests")
 def get_withdraw_requests(a=Depends(get_current_admin)):
     """Get all pending gift voucher withdrawal requests"""
-    requests = list(db.withdraw_requests.find({**_city_filter(a)}).sort("_id", -1))
+    requests = list(db.withdraw_requests.find(_scope(a, ("user_id",), ("phone",))).sort("_id", -1))
     result = []
     for r in requests:
         result.append({
@@ -2615,6 +3110,12 @@ def get_withdraw_requests(a=Depends(get_current_admin)):
             "email": r.get("email",""),
             "points": r.get("points", r.get("amount", 200)),
             "voucher_value": r.get("voucher_value", round(r.get("points", r.get("amount", 200)) / 10, 2)),
+            # Requests made before per-country rewards have no currency: they were all rupees.
+            "country": r.get("country") or "IN",
+            "currency_code": r.get("currency_code") or "INR",
+            "currency_symbol": r.get("currency_symbol") or "₹",
+            "voucher_partners": r.get("voucher_partners") or [],
+            "voucher_partner_options": _wd_partner_options(r),
             "status": r.get("status","pending"),
             "voucher_code": r.get("voucher_code",""),
             "voucher_type": r.get("voucher_type",""),
@@ -2627,20 +3128,41 @@ def get_withdraw_requests(a=Depends(get_current_admin)):
 def fulfill_withdraw_request(request_id: str, body: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Payments", "edit")
     """Send gift voucher to user - deduct points and clear pending flag"""
-    voucher_code = (body.get("voucher_code","")).strip()
-    voucher_type = body.get("voucher_type","Amazon")  # Amazon or Flipkart
+    # product_code / product_type are the names the Fulfill dialog used to send; both spellings are accepted.
+    voucher_code = str(body.get("voucher_code", body.get("product_code", "")) or "").strip()
     if not voucher_code:
         raise HTTPException(400, "Voucher code is required")
-    
-    req = db.withdraw_requests.find_one({"_id": ObjectId(request_id)})
+    try:
+        req = db.withdraw_requests.find_one({"_id": ObjectId(request_id)})
+    except Exception:
+        req = None
     if not req:
         raise HTTPException(404, "Request not found")
+    _dc.require_record(a, req, ("user_id",), ("phone",))
     if req.get("status") == "fulfilled":
         raise HTTPException(400, "Already fulfilled")
+    # The provider must be one this request's country offers; a country without partner names takes any plain name the admin types.
+    voucher_type = " ".join(str(body.get("voucher_type", body.get("product_type", "")) or "").split())
+    options = _wd_partner_options(req)
+    if options:
+        if not voucher_type:
+            voucher_type = options[0]
+        hit = [o for o in options if o.lower() == voucher_type.lower()]
+        if not hit:
+            raise HTTPException(400, {"code": "invalid_voucher_type", "field": "voucher_type",
+                                      "message": "Choose one of this request's voucher partners: " + ", ".join(options)})
+        voucher_type = hit[0]
+    else:
+        if not voucher_type:
+            raise HTTPException(400, {"code": "voucher_type_required", "field": "voucher_type", "message": "Enter the voucher provider"})
+        if len(voucher_type) < 2 or len(voucher_type) > 40 or "<" in voucher_type or ">" in voucher_type or any(ord(c) < 32 for c in voucher_type):
+            raise HTTPException(400, {"code": "invalid_voucher_type", "field": "voucher_type",
+                                      "message": "The voucher provider must be 2 to 40 characters without markup"})
     
     user_id = req.get("user_id")
-    points = int(req.get("points", req.get("amount", 200)))
-    
+    points = _wd_points(req)
+    code, _sym = _wd_currency(req)
+
     # Deduct points from user now
     user = db.accounts.find_one({"_id": ObjectId(user_id)}) or db.users.find_one({"_id": ObjectId(user_id)})
     if user:
@@ -2668,7 +3190,10 @@ def fulfill_withdraw_request(request_id: str, body: dict, a=Depends(get_current_
             "user_id": user_id,
             "type": "debit",
             "points": points,
-            "description": f"Gift Voucher Redeemed: {voucher_type} ₹{round(points/10,2)}",
+            # The value and currency stored with the request (never a rupee calculation for another country).
+            "description": f"Gift Voucher Redeemed: {voucher_type} {_wd_money(req)}",
+            "currency_code": code,
+            "voucher_value": _wd_value(req),
             "date": datetime.utcnow().strftime("%Y-%m-%d")
         })
     
@@ -2687,9 +3212,23 @@ def fulfill_withdraw_request(request_id: str, body: dict, a=Depends(get_current_
 
 # ===================== PROMO SLIDERS =====================
 
+def _slider_visible(a, d) -> bool:
+    """A country-restricted user sees a promo slider only when it is theirs: targeted to ONLY their country (`countries`), else - for a
+    merchant-attributed slider with no targeting - when its merchant is in their country. Global / legacy sliders stay with unrestricted users."""
+    from services import banner_countries as _bc
+    if not _dc.scope(a):
+        return True
+    if _bc.of(d):
+        return _bc.visible_to_admin(a, d)
+    if d.get("merchant_id") or d.get("merchant_phone"):
+        return _dc.record_in_scope(a, d, ("merchant_id",), ("merchant_phone",))
+    return False
+
+
 @router.get("/promo-sliders")
 def list_promo_sliders(a=Depends(get_current_admin)):
-    docs = list(db.promo_sliders.find().sort("sort_order", 1))
+    from services import banner_countries as _bc
+    docs = [d for d in db.promo_sliders.find().sort("sort_order", 1) if _slider_visible(a, d)]
     result = []
     for d in docs:
         created = d.get("created_at", "")
@@ -2722,6 +3261,7 @@ def list_promo_sliders(a=Depends(get_current_admin)):
             "deleted_by_admin": d.get("deleted_by_admin", False),
             "invoice_no":    d.get("invoice_no", ""),
             "approval_status": d.get("approval_status", "approved"),
+            "countries":     _bc.of(d),              # [] = all countries
         })
     return result
 
@@ -2730,6 +3270,8 @@ def create_promo_slider(data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "add")
     if not data.get("image_url"):
         raise HTTPException(400, "image_url required")
+    from services import banner_countries as _bc
+    _countries_sel = _bc.for_admin(a, data.get("countries"))
     # Auto-calculate end_date from from_date + days if not provided
     from_date = data.get("from_date", "")
     days      = int(data.get("days", 0))
@@ -2744,7 +3286,8 @@ def create_promo_slider(data: dict, a=Depends(get_current_admin)):
     # Normalize merchant_phone to last 10 digits for consistent matching
     import re as _re
     raw_phone = str(data.get("merchant_phone", "") or "").strip()
-    merchant_phone_norm = _re.sub(r'\D', '', raw_phone)[-10:] if raw_phone else ""
+    from utils.phone import slider_phone_key as _spk      # Indian -> last 10 digits (unchanged); international -> digits-only E.164
+    merchant_phone_norm = _spk(raw_phone) if raw_phone else ""
 
     doc = {
         "title":          data.get("title", ""),
@@ -2759,6 +3302,7 @@ def create_promo_slider(data: dict, a=Depends(get_current_admin)):
         "merchant_name":  data.get("merchant_name", ""),
         "merchant_phone": merchant_phone_norm,
         "source":         "admin",
+        "countries":      _countries_sel,
         "created_at":     datetime.utcnow(),
     }
     r = db.promo_sliders.insert_one(doc)
@@ -2769,11 +3313,25 @@ def update_promo_slider(sid: str, data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "edit")
     upd = {}
     import re as _re
+    from services import banner_countries as _bc
+    if _dc.scope(a) or "countries" in data:
+        try:
+            _cur = db.promo_sliders.find_one({"_id": ObjectId(sid)})
+        except Exception:
+            raise HTTPException(400, "Invalid slider ID")
+        if _cur is None:
+            if _dc.scope(a):
+                raise HTTPException(404, "Not found")
+        elif not _slider_visible(a, _cur):
+            raise HTTPException(404, "Not found")
+    if "countries" in data:
+        upd["countries"] = _bc.for_admin(a, data.get("countries"))
     for f in ["title", "image_url", "link_url", "from_date", "end_date", "merchant_name"]:
         if f in data: upd[f] = data[f]
     if "merchant_phone" in data:
         raw_p = str(data["merchant_phone"] or "").strip()
-        upd["merchant_phone"] = _re.sub(r'\D', '', raw_p)[-10:] if raw_p else ""
+        from utils.phone import slider_phone_key as _spk
+        upd["merchant_phone"] = _spk(raw_p) if raw_p else ""
     if "sort_order"    in data: upd["sort_order"]    = int(data["sort_order"])
     if "is_active"     in data: upd["is_active"]     = bool(data["is_active"])
     if "days"          in data: upd["duration_days"]  = int(data["days"])
@@ -2797,6 +3355,13 @@ def update_promo_slider(sid: str, data: dict, a=Depends(get_current_admin)):
 @router.delete("/promo-sliders/{sid}")
 def delete_promo_slider(sid: str, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "delete")
+    if _dc.scope(a):
+        try:
+            _cur = db.promo_sliders.find_one({"_id": ObjectId(sid)})
+        except Exception:
+            raise HTTPException(400, "Invalid slider ID")
+        if _cur is None or not _slider_visible(a, _cur):
+            raise HTTPException(404, "Not found")
     db.promo_sliders.delete_one({"_id": ObjectId(sid)})
     return {"message": "Deleted"}
 
@@ -2859,22 +3424,31 @@ def serve_notification_image(img_id: str):
 
 @router.get("/notifications")
 def list_notifications(a=Depends(get_current_admin)):
-    docs = list(db.notifications.find().sort("_id", -1).limit(100))
+    _own = _dc.scope(a)
+    _full = _dc.sees_full_numbers(a)
+    docs = list(db.notifications.find({"country": _own} if _own else {}).sort("_id", -1).limit(100))
     result = []
     for d in docs:
+        _tp = d.get("target_phone", "")
         result.append({
             "_id": str(d["_id"]),
             "id": str(d["_id"]),
             "title": d.get("title",""),
             "body": d.get("body",""),
             "target": d.get("target","all_users"),
-            "target_phone": d.get("target_phone",""),
+            "target_phone": _tp if _full else _dc.mask_phone(_tp),
             "target_city":  d.get("target_city",""),
             "image_url": d.get("image_url",""),
             "status": d.get("status","sent"),
             "sent_at": d.get("sent_at",""),
             "created_at": d.get("created_at",""),
             "processed": d.get("processed", d.get("sent_count", 0)),
+            # additive (Stage 1): counts of the send; absent on older records
+            "country": d.get("country", ""),
+            "sent_count": d.get("sent_count", 0),
+            "failed_count": d.get("failed_count", 0),
+            "skipped_count": d.get("skipped_count", 0),
+            "eligible_records": d.get("eligible_records"),
         })
     return result
 
@@ -2927,15 +3501,42 @@ def send_notification(data: dict, a=Depends(get_current_admin)):
     target     = (data.get("target") or "all_users").strip()
     use_topic  = data.get("use_topic", target != "specific")
     image_url  = (data.get("image_url") or "").strip()
-    # Upload to Cloudinary if it's a base64 image
-    if image_url and (image_url.startswith("data:") or not image_url.startswith("http")):
-        image_url = _cloudinary_upload(image_url, folder="offro/notifications")
+    dry_run    = bool(data.get("dry_run"))
 
     if not title or not body:
         raise HTTPException(400, "title and body are required")
 
+    from services import notification_audience as _aud
+    from services import security_audit as _sec
+    _iso = _dc.scope(a)
+    _city_limit = _aud.city_restriction(a)
+    _plan = None
+    if target == "specific":
+        if _iso or _city_limit is not None:
+            # A restricted user may only message an account inside their own country / assigned cities.
+            from routers.users import _phone_variants as _pv
+            _rec = db.accounts.find_one({"phone": {"$in": _pv((data.get("target_phone") or "").strip())}})
+            _dc.require_account(a, _rec)
+            if _city_limit is not None and not _aud._in_assigned((_rec or {}).get("city"), _city_limit):
+                raise HTTPException(404, "Not found")
+    elif target in _aud.BROADCAST_TARGETS or target == "offers":
+        # Offers is refused and city / all are resolved here, BEFORE anything is uploaded or sent (HTTPException = nothing happened).
+        _plan = _aud.build(a, "all_users" if target == "all" else target,
+                           (data.get("target_city") or "").strip(), (data.get("target_country") or "").strip())
+        use_topic = False
+    else:
+        raise HTTPException(400, "Unknown notification target")
+
+    if dry_run:                                        # counts only: nothing is uploaded, sent, stored or audited
+        return {"dry_run": True, "target": target, **_aud.summary(_plan or {})}
+
+    # Upload to Cloudinary if it's a base64 image
+    if image_url and (image_url.startswith("data:") or not image_url.startswith("http")):
+        image_url = _cloudinary_upload(image_url, folder="offro/notifications")
+
     sent_at = (datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p")
     sent_count = 0
+    fail_count = 0
     fcm_error  = ""
     status     = "queued"
 
@@ -3067,42 +3668,54 @@ def send_notification(data: dict, a=Depends(get_current_admin)):
             access_token, _pid = _get_access_token(sa_json, project_id)
 
             # ── Determine how to send ──
-            if use_topic and target != "specific":
-                # Topic-based send: one call per relevant topic
-                if target in ("all", "all_users"):
-                    topics = ["all_users"]
-                elif target == "offers":
-                    topics = ["offers"]
-                elif target == "city":
-                    city_val = (data.get("target_city") or "").strip()
-                    if not city_val:
-                        raise ValueError("target_city is required for city target")
-                    topics = [city_val.lower().replace(" ", "_").replace("-", "_") + "_users"]
-                else:
-                    topics = ["all_users"]
+            if _plan is not None:
+                # Direct-token broadcast ONLY (no topic send: it caused duplicate notifications). The audience was already resolved
+                # (country, city, role, duplicates) by services/notification_audience.build; there is no recipient cap.
+                _tokens = _plan["tokens"]
 
-                # Direct-token broadcast ONLY (no topic send).
-                # Topic send was REMOVED — it caused duplicate notifications
-                # because every device received via BOTH topic subscription
-                # AND direct token. Direct tokens are more reliable and give
-                # per-token success/failure counts.
-                fail_count = 0
-                seen_tokens = set()
-                cursor_fields = {"fcm_token": 1}
-                for coll in (db.accounts, db.users):
-                    for rec in coll.find({"fcm_token": {"$exists": True, "$ne": ""}}, cursor_fields).limit(3000):
-                        tok = (rec.get("fcm_token") or "").strip()
-                        if not tok or tok in seen_tokens:
-                            continue
-                        seen_tokens.add(tok)
-                        try:
-                            mid = _fcm_send(access_token, _pid, _build_fcm_message(token=tok))
-                            sent_count += 1
-                        except Exception as fe:
-                            fail_count += 1
-                            fcm_error = str(fe)
-                print(f"[FCM] broadcast target={target}: sent={sent_count} failed={fail_count} total_tokens={len(seen_tokens)}")
-                status = "sent" if sent_count > 0 else ("failed" if fail_count > 0 else "skipped_no_tokens")
+                def _send_tok(tok):
+                    _fcm_send(access_token, _pid, _build_fcm_message(token=tok))
+
+                if len(_tokens) > _aud.INLINE_MAX:
+                    # Large audience: persist the record first, send in the background, and let the history show the final counts.
+                    _bg_doc = {
+                        "title": title, "body": body, "target": target, "target_phone": "",
+                        "target_city": data.get("target_city", "") if target == "city" else "",
+                        "country": _plan["country"], "image_url": image_url, "status": "sending", "sent_at": sent_at,
+                        "sent_count": 0, "processed": 0, "failed_count": 0,
+                        "eligible_records": _plan["eligible_records"], "unique_tokens": _plan["unique_tokens"],
+                        "skipped_no_token": _plan["skipped_no_token"], "skipped_duplicate": _plan["skipped_duplicate"],
+                        "skipped_count": _plan["skipped_no_token"] + _plan["skipped_duplicate"],
+                        "sent_by": {k: v for k, v in _sec.admin_ref(a).items() if k != "id"},
+                        "created_at": datetime.utcnow(),
+                    }
+                    _nid = db.notifications.insert_one(_bg_doc).inserted_id
+                    _admin_ref = _sec.admin_ref(a)
+
+                    def _bg():
+                        def _progress(s_, f_):
+                            db.notifications.update_one({"_id": _nid}, {"$set": {"sent_count": s_, "processed": s_, "failed_count": f_}})
+                        res = _aud.deliver(_tokens, _send_tok, _progress)
+                        st = _aud.final_status(res["sent"], res["failed"])
+                        db.notifications.update_one({"_id": _nid}, {"$set": {
+                            "status": st, "sent_count": res["sent"], "processed": res["sent"], "failed_count": res["failed"],
+                            "error_class": res["error"]}})
+                        _sec.record("notification.send", _admin_ref, "ok" if st == "sent" else "failed", module="Notifications",
+                                    target={"type": "notification", "id": str(_nid), "country": _plan["country"]},
+                                    details={"target": target, "city": _bg_doc["target_city"], **_aud.summary(_plan),
+                                             "sent": res["sent"], "failed": res["failed"], "final_status": st})
+                    import threading as _threading
+                    _threading.Thread(target=_bg, daemon=True, name="notif-send-" + str(_nid)).start()
+                    return {"message": "Sending to %d devices in the background. Check the history for the final counts." % len(_tokens),
+                            "status": "sending", "notification_id": str(_nid), "sent_count": 0, "failed_count": 0,
+                            "skipped_count": _bg_doc["skipped_count"], **_aud.summary(_plan), "error": ""}
+
+                _res = _aud.deliver(_tokens, _send_tok)
+                sent_count = _res["sent"]
+                fail_count = _res["failed"]
+                fcm_error = ("%d of %d sends failed (%s)" % (fail_count, len(_tokens), _res["error"])) if fail_count else ""
+                print(f"[FCM] broadcast target={target}: sent={sent_count} failed={fail_count} unique_tokens={len(_tokens)}")
+                status = _aud.final_status(sent_count, fail_count)
 
             else:
                 # Token-based send: used for specific user only
@@ -3152,6 +3765,7 @@ def send_notification(data: dict, a=Depends(get_current_admin)):
         print(f"[FCM] env vars missing — queued only")
 
     # ── Persist to DB always ──
+    _fail = fail_count
     doc = {
         "title": title, "body": body, "target": target,
         "target_phone": data.get("target_phone", ""),
@@ -3160,14 +3774,27 @@ def send_notification(data: dict, a=Depends(get_current_admin)):
         "status": status, "sent_at": sent_at,
         "sent_count": sent_count, "processed": sent_count,
         "created_at": datetime.utcnow(),
+        "country": (_plan or {}).get("country", "") or _iso,
+        "sent_by": {k: v for k, v in _sec.admin_ref(a).items() if k != "id"},
     }
-    db.notifications.insert_one(doc)
+    _extra = {}
+    if _plan is not None:
+        _extra = {**_aud.summary(_plan), "failed_count": _fail, "skipped_count": _plan["skipped_no_token"] + _plan["skipped_duplicate"]}
+        doc.update({k: v for k, v in _extra.items() if k not in ("city", "country")})
+    _nid = db.notifications.insert_one(doc).inserted_id
+    if target != "specific":
+        _sec.record("notification.send", _sec.admin_ref(a), "ok" if status == "sent" else "failed", module="Notifications",
+                    target={"type": "notification", "id": str(_nid), "country": doc["country"]},
+                    details={"target": target, "city": doc["target_city"] if target == "city" else "", **_extra,
+                             "sent": sent_count, "final_status": status})
 
     msg_out = "Notification sent!" if status == "sent" else f"Notification saved (status: {status})"
     return {
         "message": msg_out,
         "status": status,
         "sent_count": sent_count,
+        "notification_id": str(_nid),
+        **_extra,
         "error": fcm_error if status not in ("sent", "queued") else "",
     }
 
@@ -3185,8 +3812,14 @@ def fcm_tokens_list(a=Depends(get_current_admin)):
     """
     tokens = []
     seen = set()
+    _iso = _dc.scope(a)
     for coll_name, coll in [("accounts", db.accounts), ("users", db.users)]:
-        for rec in coll.find({"fcm_token": {"$exists": True, "$ne": ""}}, {"fcm_token": 1, "phone": 1}).limit(500):
+        if _iso and coll_name != "accounts":        # the legacy users collection has no reliable country -> never shown to a restricted user
+            continue
+        _fq = {"fcm_token": {"$exists": True, "$ne": ""}}
+        if _iso:
+            _fq = {"$and": [_fq, _dc.account_query(_iso)]}
+        for rec in coll.find(_fq, {"fcm_token": 1, "phone": 1}).limit(500):
             tok = (rec.get("fcm_token") or "").strip()
             if not tok or tok in seen:
                 continue
@@ -3330,7 +3963,8 @@ def banner_forensics(title: str = "", phone: str = "", a=Depends(get_current_adm
                 out[k] = v
         return out
 
-    phone_digits = "".join(c for c in phone if c.isdigit())[-10:] if phone else ""
+    from utils.phone import owner_key as _okey
+    phone_digits = _okey(phone) if phone else ""
 
     mb_query_parts = []
     if title:
@@ -3370,7 +4004,7 @@ def banner_forensics(title: str = "", phone: str = "", a=Depends(get_current_adm
     # return, without anyone having to scroll a huge Network tab response.
     def _matches(row):
         t = (row.get("title") or "").lower()
-        p = "".join(c for c in (row.get("merchant_phone") or "") if c.isdigit())[-10:]
+        p = _okey(row.get("merchant_phone") or "")
         return (title and title.lower() in t) or (phone_digits and phone_digits == p)
 
     try:
@@ -3557,7 +4191,7 @@ def list_merchant_banners(a=Depends(get_current_admin)):
 
     # signature -> list of approved created_at datetimes sharing that signature
     _approved_signatures = {}
-    for s in db.promo_sliders.find({"source_banner_id": {"$exists": True, "$ne": ""}}).sort("created_at", -1):
+    for s in db.promo_sliders.find({"$and": [{"source_banner_id": {"$exists": True, "$ne": ""}}, _scope(a, ("merchant_id",), ("merchant_phone",))]} if _dc.scope(a) else {"source_banner_id": {"$exists": True, "$ne": ""}}).sort("created_at", -1):
         row = _enrich_and_build(s, "promo_sliders", override_status="approved")
         if row:
             result.append(row)
@@ -3573,7 +4207,7 @@ def list_merchant_banners(a=Depends(get_current_admin)):
     # Skip approved ones here, AND skip stray pending duplicates that share the
     # same merchant/title/store AND were created within the dedup window of an
     # already-approved banner ("duplicate" bug) — see _DEDUP_WINDOW note above.
-    for b in db.merchant_banners.find().sort("created_at", -1):
+    for b in db.merchant_banners.find(_scope(a, ("merchant_id",), ("merchant_phone",)) if _dc.scope(a) else {}).sort("created_at", -1):
         _st = b.get("approval_status", b.get("status", "pending_approval"))
         if _st == "approved" and not b.get("deleted_by_admin"):
             continue
@@ -3610,6 +4244,8 @@ def list_merchant_banners(a=Depends(get_current_admin)):
 
 @router.post("/merchant-banners/cleanup-duplicates")
 def cleanup_duplicate_merchant_banners(a=Depends(get_current_admin)):
+    if _dc.scope(a):                                # a bulk operation across every country
+        raise HTTPException(403, "Not permitted for a country-restricted user")
     """
     Hard-deletes duplicate banners — both plain merchant_banners duplicates AND
     the cross-collection case where one duplicate got approved (→ promo_sliders)
@@ -3719,6 +4355,7 @@ def cleanup_duplicate_merchant_banners(a=Depends(get_current_admin)):
 @router.put("/merchant-banners/{bid}/approve")
 def approve_merchant_banner(bid: str, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "approve")
+    _guard_banner(a, bid)
     """Approve a merchant banner — publishes it as a promo slider.
     IDEMPOTENT: If already approved, returns success without creating
     a duplicate promo_slider. One submitted banner = one banner record."""
@@ -3907,6 +4544,7 @@ def approve_merchant_banner(bid: str, a=Depends(get_current_admin)):
 @router.put("/merchant-banners/{bid}/reject")
 def reject_merchant_banner(bid: str, body: dict = {}, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "approve")
+    _guard_banner(a, bid)
     reason = body.get("reason","")
     db.merchant_banners.update_one({"_id": ObjectId(bid)}, {"$set": {
         "approval_status":"rejected",
@@ -3920,6 +4558,7 @@ def reject_merchant_banner(bid: str, body: dict = {}, a=Depends(get_current_admi
 @router.put("/merchant-banners/{bid}")
 def update_merchant_banner(bid: str, data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "edit")
+    _guard_banner(a, bid)
     """FIX 9: Admin edit merchant banner fields + status."""
     allowed = {"title", "image_url", "from_date", "end_date", "status", "duration_days"}
     update_data = {k: v for k, v in data.items() if k in allowed}
@@ -3951,6 +4590,7 @@ def update_merchant_banner(bid: str, data: dict, a=Depends(get_current_admin)):
 @router.delete("/merchant-banners/{bid}")
 def delete_merchant_banner(bid: str, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "delete")
+    _guard_banner(a, bid)
     """Soft-delete: marks banner as inactive + deleted_by_admin in BOTH collections.
     PERMANENT FIX: Searches merchant_banners first, then promo_sliders.
     Always syncs deleted_by_admin flag to both so Flutter shows 'Removed by Admin'."""
@@ -3991,6 +4631,7 @@ def delete_merchant_banner(bid: str, a=Depends(get_current_admin)):
 @router.delete("/merchant-banners/{bid}/hard")
 def hard_delete_merchant_banner(bid: str, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "delete")
+    _guard_banner(a, bid)
     """Permanently delete ONE specific banner record by id, plus its DIRECT
     linked counterpart only (merchant_banners doc <-> its own promo_slider via
     source_banner_id). Intentionally never matches by title/content — that
@@ -4029,6 +4670,7 @@ def hard_delete_merchant_banner(bid: str, a=Depends(get_current_admin)):
 @router.put("/merchant-banners/{bid}/toggle")
 def toggle_merchant_banner(bid: str, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "edit")
+    _guard_banner(a, bid)
     """Toggle is_active ON/OFF for a merchant banner.
     PERMANENT FIX: Searches merchant_banners first, then promo_sliders (approved banners live there).
     Always syncs both collections to stay in agreement."""
@@ -4085,8 +4727,11 @@ def toggle_merchant_banner(bid: str, a=Depends(get_current_admin)):
 # ═══════════════════════════════════════════════════════════
 
 @router.get("/invoices/full")
-def list_all_invoices(a=Depends(get_current_admin)):
+def list_all_invoices(country: str = "", a=Depends(get_current_admin)):
     """All merchant invoices: stores, banners, and vouchers — TASK 10: no zero amounts."""
+    _check_perm(a, "Payments", "view")
+    _pc_want = _pcountry.parse_filter(country)
+    _pcs = _pcountry.PaymentCountries()
     def _fmt(v):
         if not v: return ""
         if isinstance(v, datetime): return v.strftime("%d %b %Y")
@@ -4100,7 +4745,7 @@ def list_all_invoices(a=Depends(get_current_admin)):
     seen_invoice_nos = set()   # FIX T1: dedup by invoice_no, not by ObjectId
 
     # 1. Primary: central invoices collection (most authoritative — always wins)
-    for inv in db.invoices.find().sort("created_at", -1):
+    for inv in db.invoices.find(_scope(a, ("merchant_id",), ("merchant_phone",)) if _dc.scope(a) else {}).sort("created_at", -1):
         ino = inv.get("invoice_no", str(inv["_id"])[:8].upper())
         if ino and ino in seen_invoice_nos: continue
         if ino: seen_invoice_nos.add(ino)
@@ -4140,10 +4785,11 @@ def list_all_invoices(a=Depends(get_current_admin)):
             "end_date":        _fmt(ed),
             "created_at":      _fmtdt(inv.get("created_at")),
             "_status":         "paid",
+            **_pcs.fields(inv, [inv.get("merchant_id"), inv.get("account_id")], [inv.get("merchant_phone")]),
         })
 
     # 2. Paid banners not already in invoices collection
-    for b in db.merchant_banners.find({"payment_status":"paid"}).sort("created_at",-1):
+    for b in db.merchant_banners.find({"$and": [{"payment_status":"paid"}, _scope(a, ("merchant_id",), ("merchant_phone",))]} if _dc.scope(a) else {"payment_status":"paid"}).sort("created_at",-1):
         ino = b.get("invoice_no", str(b["_id"])[:8].upper())
         if ino and ino in seen_invoice_nos: continue   # FIX T1: skip if invoice already in set
         if ino: seen_invoice_nos.add(ino)
@@ -4172,10 +4818,43 @@ def list_all_invoices(a=Depends(get_current_admin)):
             "end_date":        _fmt(b.get("end_date")),
             "created_at":      _fmtdt(b.get("created_at")),
             "_status":         "paid",
+            **_pcs.fields(b, [b.get("merchant_id")], [b.get("merchant_phone")]),
         })
 
+    result = [r for r in result if _pcountry.keep(r, _pc_want)]
     result.sort(key=lambda x: x.get("created_at",""), reverse=True)
     return result
+
+@router.get("/payments/country-report")
+def payments_country_report(a=Depends(get_current_admin)):
+    """READ-ONLY report of historical payment records whose country / currency is not stored or cannot be told (nothing is changed).
+    Counts only - no names, phones or ids."""
+    _check_perm(a, "Payments", "view")
+    pcs = _pcountry.PaymentCountries()
+    sources = (
+        ("invoices", db.invoices, ("merchant_id", "account_id"), ("merchant_phone",)),
+        ("subscriptions", db.subscriptions, ("merchant_id",), ("merchant_phone",)),
+        ("merchant_banners_paid", db.merchant_banners, ("merchant_id",), ("merchant_phone",)),
+    )
+    out, total = {}, 0
+    for name, col, idf, phf in sources:
+        q = {"payment_status": "paid"} if name == "merchant_banners_paid" else {}
+        sc = _scope(a, idf, phf) if _dc.scope(a) else {}
+        if sc:
+            q = {"$and": [q, sc]} if q else sc
+        stat = {"records": 0, "country_from_record": 0, "country_from_owner": 0, "country_unresolved": 0,
+                "currency_recorded": 0, "currency_legacy_default_inr": 0, "currency_not_recorded": 0}
+        for r in col.find(q):
+            f = pcs.fields(r, [r.get(k) for k in idf], [r.get(k) for k in phf])
+            stat["records"] += 1
+            stat["country_from_record" if f["country_source"] == "record" else
+                 "country_unresolved" if f["country_source"] == "unresolved" else "country_from_owner"] += 1
+            stat["currency_" + f["currency_source"]] += 1
+        out[name] = stat
+        total += stat["records"]
+    return {"total_records": total, "collections": out, "read_only": True,
+            "note": "No record was modified. Records without a stored country take their country from the paying account."}
+
 
 @router.get("/banner-pricing")
 def get_banner_pricing(a=Depends(get_current_admin)):
@@ -4228,6 +4907,9 @@ def list_reviews(
     query = {}
     if store_id:
         query["store_id"] = store_id
+    _ok = _ids_in_country(a, "store")
+    if _ok is not None:
+        query = {"$and": [query, {"store_id": {"$in": sorted(_ok)}}]}
     reviews = list(
         db.reviews.find(query)
         .sort("created_at", -1)
@@ -4261,6 +4943,7 @@ def list_reviews(
 @router.delete("/reviews/{review_id}")
 def delete_review(review_id: str, a=Depends(get_current_admin)):
     """Admin deletes an inappropriate review."""
+    _guard_review(a, "reviews", review_id, "store")
     try:
         res = db.reviews.delete_one({"_id": ObjectId(review_id)})
     except Exception:
@@ -4273,7 +4956,8 @@ def delete_review(review_id: str, a=Depends(get_current_admin)):
 @router.get("/reviews/stats")
 def review_stats(a=Depends(get_current_admin)):
     """Return review counts grouped by store."""
-    pipeline = [
+    _ok = _ids_in_country(a, "store")
+    pipeline = ([{"$match": {"store_id": {"$in": sorted(_ok)}}}] if _ok is not None else []) + [
         {"$group": {"_id": "$store_id", "count": {"$sum": 1}, "avg": {"$avg": "$rating"}}},
         {"$sort": {"count": -1}},
         {"$limit": 50},
@@ -4300,17 +4984,22 @@ def review_stats(a=Depends(get_current_admin)):
 # CITIES MANAGEMENT
 # ════════════════════════════════════════════════════════
 
-@router.get("/cities")
-def admin_get_cities(a=Depends(get_current_admin)):
-    cities = list(db.cities.find({}).sort("sort_order", 1))
-    return [{
-        "id":         str(c["_id"]),
-        "name":       c.get("name", ""),
-        "image_url":  c.get("image_url", ""),
-        "sort_order": c.get("sort_order", 0),
-        "active":     c.get("active", True),
-        "created_at": str(c.get("created_at", "")),
-    } for c in cities]
+@router.post("/cities/assign-country")
+def admin_assign_city_country(body: dict, a=Depends(get_current_admin)):
+    """One explicit, admin-triggered step: give `country` to every city that has none yet (the cities that existed before cities
+    carried a country). Cities that already have a country are never changed. Returns how many were updated."""
+    _check_perm(a, "Cities", "edit")
+    from services import cities as _city
+    iso = _city.normalize_country((body or {}).get("country"))
+    if not iso:
+        raise HTTPException(400, "A supported country is required")
+    _no_country = {"$or": [{"country": {"$exists": False}}, {"country": ""}, {"country": None}]}
+    if (body or {}).get("preview") in (True, "true", 1, "1"):
+        # Preview only: which cities WOULD be assigned. Nothing is written.
+        would = [{"id": str(c["_id"]), "name": c.get("name", "")} for c in db.cities.find(_no_country)]
+        return {"ok": True, "preview": True, "country": iso, "would_update": len(would), "cities": would}
+    res = db.cities.update_many(_no_country, {"$set": {"country": iso}})
+    return {"ok": True, "country": iso, "updated": res.modified_count}
 
 
 
@@ -4355,50 +5044,8 @@ def admin_seed_cities(a=Depends(get_current_admin)):
     )
     return {"ok": True, "added": added, "skipped": skipped}
 
-@router.post("/cities")
-def admin_create_city(body: dict, a=Depends(get_current_admin)):
-    _check_perm(a, "Cities", "add")
-    name = body.get("name", "").strip()
-    if not name:
-        raise HTTPException(400, "City name required")
-    existing = db.cities.find_one({"name": {"$regex": f"^{name}$", "$options": "i"}})
-    if existing:
-        raise HTTPException(400, "City already exists")
-    is_active = bool(body.get("active", True))
-    doc = {
-        "name":       name,
-        "image_url":  body.get("image_url", ""),
-        "sort_order": int(body.get("sort_order", 0)),
-        "active":     is_active,
-        "status":     "active" if is_active else "inactive",
-        "created_at": datetime.utcnow().isoformat(),
-    }
-    result = db.cities.insert_one(doc)
-    return {"ok": True, "id": str(result.inserted_id)}
-
-
-@router.put("/cities/{city_id}")
-def admin_update_city(city_id: str, body: dict, a=Depends(get_current_admin)):
-    _check_perm(a, "Cities", "edit")
-    update = {}
-    for field in ["name", "image_url", "sort_order", "active"]:
-        if field in body:
-            update[field] = body[field]
-    # Sync 'status' field with 'active' so public API works correctly
-    if "active" in body:
-        update["status"] = "active" if bool(body["active"]) else "inactive"
-    if not update:
-        raise HTTPException(400, "Nothing to update")
-    db.cities.update_one({"_id": ObjectId(city_id)}, {"$set": update})
-    return {"ok": True}
-
-
-@router.delete("/cities/{city_id}")
-def admin_delete_city(city_id: str, a=Depends(get_current_admin)):
-    _check_perm(a, "Cities", "delete")
-    db.cities.delete_one({"_id": ObjectId(city_id)})
-    return {"ok": True}
-
+# NOTE: list / create / update / delete / status / popular-order / import / verify of cities live in routers/admin_cities.py
+# (registered before this router). Image upload, seed and assign-country stay here.
 
 @router.post("/cities/{city_id}/upload-image")
 async def admin_upload_city_image(city_id: str, file: UploadFile = File(...), a=Depends(get_current_admin)):
@@ -4415,30 +5062,41 @@ async def admin_upload_city_image(city_id: str, file: UploadFile = File(...), a=
 # DEFAULT IMAGES MANAGEMENT
 # ════════════════════════════════════════════════════════
 
-@router.get("/default-images")
-def admin_get_default_images(a=Depends(get_current_admin)):
-    doc = db.settings.find_one({"_type": "default_images"})
+def _di_error(e):
+    """Country-mapping refusals as HTTP errors: {"code", "message"} so the dashboard can show a clear message."""
+    return HTTPException(status_code=e.status, detail={"code": e.code, "message": e.message})
 
-    def _as_list(v):
-        if isinstance(v, list): return v
-        if v: return [v]
-        return []
+
+@router.get("/default-images")
+def admin_get_default_images(country: str = "", a=Depends(get_current_admin)):
+    """Default images for the dashboard. `?country=` filters what is listed: omitted / all = everything (as before), an ISO code
+    (e.g. SA) = images mapped to that country, global = images with no country (All countries). The URL arrays keep their original
+    shape; `items` adds each image's countries, `no_service_variants` the country-specific Service Unavailable entries."""
+    try:
+        flt = _di.clean_filter(country)
+    except _di.DefaultImageError as e:
+        raise _di_error(e)
+    doc = db.settings.find_one({"_type": "default_images"})
+    items = _di.admin_items(doc or {}, flt)
+    extra = {"items": items, "filter": flt, "no_service_variants": _di.admin_variants(flt),
+             "countries": _countries_mod.supported_countries()}
 
     if not doc:
         return {"store": [], "product": [], "offer": [], "city": [], "merchant_banner": [],
                 "merchant_banner_explore_url": "",
-                "no_service_url": "", "no_service_title": "", "no_service_message": ""}
+                "no_service_url": "", "no_service_title": "", "no_service_message": "", **extra}
     return {
-        "store":              _as_list(doc.get("store", "")),
-        "product":            _as_list(doc.get("product", "")),
-        "offer":              _as_list(doc.get("offer", "")),
-        "city":               _as_list(doc.get("city", "")),
-        "merchant_banner":    _as_list(doc.get("merchant_banner", "")),
+        "store":              [i["url"] for i in items["store"]],
+        "product":            [i["url"] for i in items["product"]],
+        "offer":              [i["url"] for i in items["offer"]],
+        "city":               [i["url"] for i in items["city"]],
+        "merchant_banner":    [i["url"] for i in items["merchant_banner"]],
         # The ONE default merchant-banner media marked "Explore <City>" (empty = none).
         "merchant_banner_explore_url": doc.get("merchant_banner_explore_url", "") or "",
         "no_service_url":     doc.get("no_service_url", ""),
         "no_service_title":   doc.get("no_service_title", ""),
         "no_service_message": doc.get("no_service_message", ""),
+        **extra,
     }
 
 
@@ -4450,23 +5108,77 @@ def admin_update_default_image_urls(body: dict, a=Depends(get_current_admin)):
     action = body.get("action", "add")
     if field not in ["store", "product", "offer", "city", "merchant_banner"]:
         raise HTTPException(400, "Invalid image type")
+    try:
+        countries = _di.clean_countries(body.get("countries"))      # validated BEFORE anything is stored; [] = All countries
+    except _di.DefaultImageError as e:
+        raise _di_error(e)
     if action == "add" and url:
-        db.settings.update_one(
-            {"_type": "default_images"},
-            {"$addToSet": {field: url}},
-            upsert=True
-        )
+        _di_add_url(field, url)
+        if countries:
+            _di.set_mapping(field, url, countries, str(a.get("_id", "")))
     elif action == "remove" and url:
         db.settings.update_one(
             {"_type": "default_images"},
             {"$pull": {field: url}}
         )
+        _di.clear_mapping(field, url)
         # Removing the media that carried the "Explore <City>" flag clears the flag too.
         if field == "merchant_banner":
             db.settings.update_one(
                 {"_type": "default_images", "merchant_banner_explore_url": url},
                 {"$unset": {"merchant_banner_explore_url": ""}}
             )
+    return {"ok": True, "countries": countries if action == "add" else []}
+
+
+def _di_add_url(field: str, url: str) -> None:
+    """Appends one URL to a category array (same behaviour as before, including converting an old single-string value)."""
+    existing_doc = db.settings.find_one({"_type": "default_images"}, {field: 1})
+    existing_val = (existing_doc or {}).get(field, []) if existing_doc else []
+    if isinstance(existing_val, str):
+        db.settings.update_one({"_type": "default_images"},
+                               {"$set": {field: [existing_val, url] if existing_val else [url]}}, upsert=True)
+    else:
+        db.settings.update_one({"_type": "default_images"}, {"$addToSet": {field: url}}, upsert=True)
+
+
+@router.put("/default-images/countries")
+def admin_set_default_image_countries(body: dict, a=Depends(get_current_admin)):
+    """Edit the countries of ONE existing image: {type, url, countries}. [] = All countries. The image itself is never changed."""
+    _check_perm(a, "Settings", "edit")
+    try:
+        return {"ok": True, **_di.update_image_countries(body.get("type"), body.get("url"), body.get("countries"), str(a.get("_id", "")))}
+    except _di.DefaultImageError as e:
+        raise _di_error(e)
+
+
+@router.post("/default-images/no-service-variants")
+def admin_create_no_service_variant(body: dict, a=Depends(get_current_admin)):
+    """A country-specific Service Unavailable screen {url, title, message, countries (at least one)}. The existing single config
+    stays the 'All countries' one."""
+    _check_perm(a, "Settings", "edit")
+    try:
+        return {"ok": True, "variant": _di.create_variant(body, str(a.get("_id", "")))}
+    except _di.DefaultImageError as e:
+        raise _di_error(e)
+
+
+@router.put("/default-images/no-service-variants/{variant_id}")
+def admin_update_no_service_variant(variant_id: str, body: dict, a=Depends(get_current_admin)):
+    _check_perm(a, "Settings", "edit")
+    try:
+        return {"ok": True, "variant": _di.update_variant(variant_id, body, str(a.get("_id", "")))}
+    except _di.DefaultImageError as e:
+        raise _di_error(e)
+
+
+@router.delete("/default-images/no-service-variants/{variant_id}")
+def admin_delete_no_service_variant(variant_id: str, a=Depends(get_current_admin)):
+    _check_perm(a, "Settings", "edit")
+    try:
+        _di.delete_variant(variant_id)
+    except _di.DefaultImageError as e:
+        raise _di_error(e)
     return {"ok": True}
 
 
@@ -4541,13 +5253,19 @@ async def admin_update_default_images(
     offer_file: UploadFile = File(None),
     city_file: UploadFile = File(None),
     merchant_banner_file: UploadFile = File(None),
+    countries: str = Form(""),
     a=Depends(get_current_admin),
 ):
     _check_perm(a, "Settings", "edit")
     """
-    File-upload variant. All image types store as arrays ($addToSet) — uploads never replace,
+    File-upload variant. Optional `countries` (comma separated ISO codes, validated before anything is uploaded) maps the uploaded
+    image to those countries; empty = All countries (as before). All image types store as arrays ($addToSet) — uploads never replace,
     they always append. Uploads go to Cloudinary when configured; fall back to base64 otherwise.
     """
+    try:
+        clean_countries = _di.clean_countries(countries)
+    except _di.DefaultImageError as e:
+        raise _di_error(e)
     for field, f in [
         ("store", store_file),
         ("product", product_file),
@@ -4586,7 +5304,9 @@ async def admin_update_default_images(
                     {"$addToSet": {field: final_url}},
                     upsert=True,
                 )
-    return {"ok": True}
+            if clean_countries:
+                _di.set_mapping(field, final_url, clean_countries, str(a.get("_id", "")))
+    return {"ok": True, "countries": clean_countries}
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -4597,7 +5317,10 @@ async def admin_update_default_images(
 def list_admin_banners(a=Depends(get_current_admin)):
     """Admin-created banners — stored in admin_banners (separate from promo_sliders = merchant banners)."""
     banners = []
+    from services import banner_countries as _bc
     for b in db.admin_banners.find().sort("sort_order", 1):
+        if not _bc.visible_to_admin(a, b):          # country-restricted users only see banners targeted to their own country
+            continue
         created = b.get("created_at", "")
         created_str = created.strftime("%d %b %Y %H:%M") if isinstance(created, datetime) else str(created)[:16]
         banners.append({
@@ -4609,6 +5332,7 @@ def list_admin_banners(a=Depends(get_current_admin)):
             "sort":       b.get("sort_order", 0),
             "is_pinned":  b.get("is_pinned", False),
             "is_active":  b.get("is_active", True),
+            "countries":  _bc.of(b),               # [] = all countries (every banner made before country targeting)
             "created_at": created_str,
         })
     return banners
@@ -4618,6 +5342,8 @@ def list_admin_banners(a=Depends(get_current_admin)):
 def create_admin_banner(data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "add")
     """Creates an admin banner in the admin_banners collection."""
+    from services import banner_countries as _bc
+    _countries_sel = _bc.for_admin(a, data.get("countries"))
     doc = {
         "image_url":  data.get("image_url", ""),
         "title":      data.get("title", ""),
@@ -4627,6 +5353,7 @@ def create_admin_banner(data: dict, a=Depends(get_current_admin)):
         "is_pinned":  bool(data.get("is_pinned", False)),
         "is_active":  bool(data.get("is_active", True)),
         "source":     "admin",
+        "countries":  _countries_sel,
         "created_at": datetime.utcnow(),
     }
     res = db.admin_banners.insert_one(doc)
@@ -4637,7 +5364,18 @@ def create_admin_banner(data: dict, a=Depends(get_current_admin)):
 def update_admin_banner(bid: str, data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "edit")
     from bson import ObjectId
+    from services import banner_countries as _bc
     update = {}
+    if _dc.scope(a) or "countries" in data:
+        try:
+            _cur = db.admin_banners.find_one({"_id": ObjectId(bid)})
+        except Exception:
+            raise HTTPException(400, "Invalid banner ID")
+        if _cur is None and _dc.scope(a):
+            raise HTTPException(404, "Not found")
+        _bc.require_visible(a, _cur)
+    if "countries" in data:
+        update["countries"] = _bc.for_admin(a, data.get("countries"))
     for f in ["image_url", "title", "subtitle", "link_url", "is_pinned", "is_active"]:
         if f in data:
             update[f] = data[f]
@@ -4656,6 +5394,14 @@ def update_admin_banner(bid: str, data: dict, a=Depends(get_current_admin)):
 def delete_admin_banner(bid: str, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "delete")
     from bson import ObjectId
+    from services import banner_countries as _bc
+    if _dc.scope(a):
+        try:
+            _bc.require_visible(a, db.admin_banners.find_one({"_id": ObjectId(bid)}))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(400, "Invalid banner ID")
     try:
         db.admin_banners.delete_one({"_id": ObjectId(bid)})
     except Exception:
@@ -4671,6 +5417,7 @@ def delete_admin_banner(bid: str, a=Depends(get_current_admin)):
 def set_product_review_visibility(review_id: str, body: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Reports", "edit")
     """Toggle a product review's visibility in the app."""
+    _guard_review(a, "product_reviews", review_id, "product")
     try:
         visible = bool(body.get("visible", True))
         result = db.product_reviews.update_one(
@@ -4687,6 +5434,7 @@ def set_product_review_visibility(review_id: str, body: dict, a=Depends(get_curr
 def delete_product_review(review_id: str, a=Depends(get_current_admin)):
     _check_perm(a, "Reports", "delete")
     """Admin: delete a product review by ID."""
+    _guard_review(a, "product_reviews", review_id, "product")
     try:
         db.product_reviews.delete_one({"_id": ObjectId(review_id)})
     except Exception:
@@ -4705,6 +5453,9 @@ def delete_product_review(review_id: str, a=Depends(get_current_admin)):
 def list_influencer_reviews(a=Depends(get_current_admin)):
     """Admin: list all influencer reviews across all influencers."""
     reviews = list(db.influencer_reviews.find().sort("created_at", -1))
+    _ok = _ids_in_country(a, "influencer")
+    if _ok is not None:
+        reviews = [r for r in reviews if str(r.get("influencer_id") or "") in _ok]
 
     iids = {r.get("influencer_id") for r in reviews if r.get("influencer_id")}
     ioids = []
@@ -4748,6 +5499,7 @@ def delete_influencer_review(review_id: str, a=Depends(get_current_admin)):
     to 0 rather than leaving a stale non-zero value with nothing behind it.
     """
     _check_perm(a, "Influencers", "delete")
+    _guard_review(a, "influencer_reviews", review_id, "influencer")
     try:
         oid = ObjectId(review_id)
     except Exception:
