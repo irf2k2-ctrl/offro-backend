@@ -4,6 +4,7 @@ Merchant App Router — self-service portal
 from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import JSONResponse
 from database import db
+from services import country_context as _cc
 from bson import ObjectId
 from datetime import datetime, timedelta
 import uuid, qrcode, io, base64, hmac, hashlib, re
@@ -85,6 +86,7 @@ def _banner_media(data: dict):
     url = _cloudinary_upload(raw, folder="offro/banners")
     return url, _make_thumb_url(url), "image"
 
+from services import store_status as _ss
 router = APIRouter(tags=["MerchantApp"])
 
 import os as _os
@@ -222,6 +224,40 @@ def _require_store_location(*, lat, lng, city, state):
     return lat_f, lng_f
 
 
+def _store_country_rules(m: dict, data: dict, *, city, phone, existing_city=None, creating=False) -> dict:
+    """Country rules for a merchant's Store (Phase 1). The merchant never chooses a country: it is the ACCOUNT's (utils.countries.account_country).
+    The app may also send `country` (its own account's, derived invisibly); that marks a build that offers City Master suggestions:
+      * `country` that is not the account's -> 400;
+      * the store's city must belong to that country (City Master): a city of ANOTHER country is always refused; a city unknown to
+        the master is refused for a non-India country only when the app sent `country` (older builds and India stay lenient);
+      * a city that did not change on an edit never blocks it (legacy stores keep saving);
+      * with `country` sent for a non-India account the store phone must be a valid mobile of that country (stored as E.164);
+        India's phone handling is exactly as before.
+    Returns {"country": iso-or-"", "phone": value to store or None (= leave as sent)}."""
+    from utils import countries as _ctry
+    from utils import phone as _ph
+    from services import city_master as _cm
+    info = _ctry.account_country(m or {})
+    own = info["iso"] if info else ""
+    sent = str(data.get("country") or "").strip().upper()
+    if sent and own and sent != own:
+        raise HTTPException(400, "The store's country must be your account's country.")
+    iso = sent or own
+    out = {"country": sent, "phone": None}
+    city_s = " ".join(str(city or "").split())
+    if iso and city_s and (creating or city_s.lower() != " ".join(str(existing_city or "").split()).lower()):
+        err = _cm.check_city_in_country(city_s, iso, strict=bool(sent))
+        if err:
+            raise HTTPException(400, err.message)
+    ph = str(phone or "").strip()
+    if sent and sent != "IN" and ph:
+        reg = _ph.register_phone(ph, sent)
+        if not reg.phone:
+            raise HTTPException(400, "Please enter a valid mobile number for your country.")
+        out["phone"] = reg.phone
+    return out
+
+
 def _mid(m: dict) -> str:
     """Return the correct merchant_id for DB queries.
 
@@ -264,12 +300,14 @@ _CHECKOUT_SCOPES = {"STORE", "BANNERS", "PRODUCTS"}  # real checkout types (excl
 _DISCOUNT_TYPES  = {"VALUE", "PERCENTAGE"}
 
 
-def _resolve_discount(discount_code: str, checkout_scope: str, pre_tax_amount: float) -> dict:
+def _resolve_discount(discount_code: str, checkout_scope: str, pre_tax_amount: float, currency: str = "INR") -> dict:
     """Authoritative discount lookup + calculation against db.discounts.
 
     checkout_scope: one of "STORE", "BANNERS", "PRODUCTS" — the scope of the
     checkout currently being performed (never "ALL"; that's a code-side value).
     pre_tax_amount: the taxable (pre-GST) order amount discount is applied against.
+    currency: ISO code of the order. A fixed-amount ("VALUE") code is an INR amount (or carries its own `currency` field) and is NEVER
+    applied to an order in another currency - there is no conversion. A percentage code works in any currency.
 
     Returns a dict with keys: code, type, applies_to, discount_value,
     discount_amount, message. discount_amount is always <= pre_tax_amount and
@@ -309,6 +347,9 @@ def _resolve_discount(discount_code: str, checkout_scope: str, pre_tax_amount: f
     if dtype not in _DISCOUNT_TYPES:
         dtype = "VALUE"
     configured_value = float(disc.get("value", 0) or 0)
+    _cur = (currency or "INR").upper()
+    if dtype == "VALUE" and str(disc.get("currency") or "INR").upper() != _cur:
+        raise HTTPException(400, f"Code '{code}' is a fixed-amount code and cannot be used for {_cur} orders. Use a percentage code.")
 
     if dtype == "PERCENTAGE":
         amount = round(pre_tax_amount * configured_value / 100.0, 2)
@@ -324,7 +365,7 @@ def _resolve_discount(discount_code: str, checkout_scope: str, pre_tax_amount: f
         "applies_to": scope,
         "discount_value": configured_value,
         "discount_amount": amount,
-        "message": f"Code '{code}' applied — ₹{amount:.2f} off",
+        "message": f"Code '{code}' applied — {'₹' if _cur == 'INR' else _cur + ' '}{amount:.2f} off",
     }
 
 
@@ -358,7 +399,20 @@ def merchant_register(data: dict):
     area  = data.get("area", "").strip()
     if not name or not phone:
         raise HTTPException(400, "Name and phone are required")
-    if db.accounts.find_one({"phone": {"$in": [phone, phone[-10:] if len(phone)>=10 else phone]}}):
+    from utils import phone as _ph
+    country = _ph.request_country(data)
+    _reg = _ph.register_phone(phone, country)
+    if _ph.intl_enabled() and _reg.error:
+        raise HTTPException(400, "Please enter a valid mobile number for the selected country.")
+    # International number (valid, non-Indian): stored as E.164 everywhere, matched by exact E.164 only.
+    # Indian / country-less number: EXACTLY the previous behaviour (raw phone, last-10 duplicate check, last-10 final value).
+    intl_phone = _reg.phone if (_reg.country and _reg.country != "IN") else ""
+    if intl_phone:
+        phone = intl_phone
+        dup_keys = _ph.account_lookup_keys(phone, country)
+    else:
+        dup_keys = [phone, phone[-10:] if len(phone)>=10 else phone]
+    if db.accounts.find_one({"phone": {"$in": dup_keys}}):
         raise HTTPException(400, "Phone already registered. Please login.")
     merchant = {
         "name": name, "phone": phone,
@@ -376,9 +430,9 @@ def merchant_register(data: dict):
     # Sync to unified accounts collection
     from routers.users import _phone_variants as _pv
     db.accounts.update_one(
-        {"phone": {"$in": _pv(phone)}},
+        {"phone": {"$in": _pv(phone, country)}},
         {"$set": {
-            "phone":         re.sub(r"\D", "", phone)[-10:],
+            "phone":         intl_phone or re.sub(r"\D", "", phone)[-10:],
             "name":          name,
             "city":          data.get("city", ""),
             "status":        "active",
@@ -393,13 +447,16 @@ def merchant_register(data: dict):
     return {"message": "Registered successfully. You can now login.", "merchant_id": str(merchant_oid)}
 
 @router.post("/login")
-def merchant_login(data: dict):
+def merchant_login(data: dict, request: Request):
     """Unified merchant login — checks accounts first, falls back to merchants."""
     from routers.users import _phone_variants as _pv
     phone = str(data.get("phone", "")).strip()
     if not phone:
         raise HTTPException(400, "Phone required")
-    variants = _pv(phone)
+    variants = _pv(phone, __import__("utils.phone", fromlist=["x"]).request_country(data))      # lookup keys only; token logic below is unchanged
+    # D2: same proof rule as /user/account-login (services/login_proof.py): phone alone is never enough.
+    from services import login_proof as _lp
+    _lp.require_login_proof(request, data, variants)
 
     # Check unified accounts collection first
     acct = db.accounts.find_one({"phone": {"$in": variants}})
@@ -460,7 +517,7 @@ def check_merchant_phone(data: dict):
     phone = (data.get("phone") or "").strip()
     if not phone:
         raise HTTPException(400, "Phone required")
-    variants = _pv(phone)
+    variants = _pv(phone, __import__("utils.phone", fromlist=["x"]).request_country(data))
     acct = db.accounts.find_one({"phone": {"$in": variants}})
     if acct:
         return {"registered": True, "role": "merchant" if "merchant" in acct.get("roles",[]) else "user"}
@@ -500,30 +557,16 @@ def my_stores(m=Depends(get_merchant)):
     for s in db.stores.find({"merchant_id": mid}):
         sub_end = s.get("subscription_end")
         sub_end_str = ""
-        sub_end_dt = None
         if sub_end:
-            if isinstance(sub_end, datetime):
-                sub_end_dt = sub_end
-                sub_end_str = sub_end.strftime("%d %b %Y")
-            else:
-                sub_end_str = str(sub_end)
-                try:
-                    sub_end_dt = datetime.fromisoformat(str(sub_end).replace("Z", ""))
-                except Exception:
-                    sub_end_dt = None
-        # EFFECTIVE STATUS: the stored "status" flag is only ever flipped to
-        # "active" once by admin approval and never revisited afterwards, so a
-        # store whose subscription has since lapsed kept showing "Active"
-        # forever here (admin dashboard computes this live from the date, this
-        # endpoint didn't). Override the displayed status to "expired" once
-        # subscription_end has passed — end-of-day grace, same rule the admin
-        # dashboard uses — without touching the underlying stored field.
+            sub_end_str = sub_end.strftime("%d %b %Y") if isinstance(sub_end, datetime) else str(sub_end)
+        # EFFECTIVE STATUS: one shared rule (services/store_status.py) used by
+        # the admin dashboard, the customer app and this endpoint: latest paid
+        # subscription end (or the store copy), valid through that day (IST).
+        _eff_end = _ss.store_effective_end(db, s)
+        if _eff_end is not None and (not sub_end_str or _eff_end > (_ss.parse_dt(sub_end) or datetime.min)):
+            sub_end_str = _eff_end.strftime("%d %b %Y")
         raw_status = s.get("status", "draft")
-        eff_status = raw_status
-        if raw_status == "active" and sub_end_dt is not None:
-            _eod = sub_end_dt.replace(hour=23, minute=59, second=59, microsecond=0)
-            if _eod < _now:
-                eff_status = "expired"
+        eff_status = _ss.effective_status(raw_status, _eff_end)
         # Count active deals for this store
         sid = str(s["_id"])
         deal_count = db.deals.count_documents({"store_id": sid, "status": "active"})             if "deals" in db.list_collection_names() else 0
@@ -566,6 +609,7 @@ def create_merchant_store(data: dict, m=Depends(get_merchant)):
         lat=data.get("lat"), lng=data.get("lng"),
         city=data.get("city"), state=data.get("state"),
     )
+    _rules = _store_country_rules(m, data, city=data.get("city"), phone=data.get("phone"), creating=True)
     store = {
         "merchant_id": _mid(m),
         "merchant_name": m.get("name"),
@@ -575,7 +619,7 @@ def create_merchant_store(data: dict, m=Depends(get_merchant)):
         "city":          data.get("city", ""),
         "area":          data.get("area") or m.get("area", ""),
         "address":       data.get("address", ""),
-        "phone":         data.get("phone") or m.get("phone", ""),
+        "phone":         _rules["phone"] or data.get("phone") or m.get("phone", ""),
         "about":         data.get("about", ""),
         "open_time":     data.get("open_time", ""),
         "close_time":    data.get("close_time", ""),
@@ -588,6 +632,8 @@ def create_merchant_store(data: dict, m=Depends(get_merchant)):
         "is_new_in_town": False,
         "created_at":   datetime.utcnow(),
     }
+    if _rules["country"]:
+        store["country"] = _rules["country"]       # only a build that sent the (account's) country stamps it; older stores/builds: nothing new
     # Optional Store Logo ("Upload Logo") picked on the Add Store screen — same
     # field the edit endpoint writes (image2_url); omitted when none was chosen.
     _logo2 = data.get("image2")
@@ -607,14 +653,12 @@ def get_merchant_store(sid: str, m=Depends(get_merchant)):
     if not store: raise HTTPException(404, "Store not found")
     sub_end = store.get("subscription_end")
     sub_end_str = sub_end.strftime("%d %b %Y") if isinstance(sub_end, datetime) else (str(sub_end) if sub_end else "")
-    # EFFECTIVE STATUS — same lapsed-subscription check as my_stores() so the
-    # Edit screen and My Stores list never disagree on Active vs Expired.
-    _raw_status = store.get("status", "draft")
-    _eff_status = _raw_status
-    if _raw_status == "active" and isinstance(sub_end, datetime):
-        _eod = sub_end.replace(hour=23, minute=59, second=59, microsecond=0)
-        if _eod < datetime.utcnow():
-            _eff_status = "expired"
+    # EFFECTIVE STATUS — identical rule to my_stores() and the admin/customer
+    # views (services/store_status.py).
+    _eff_end = _ss.store_effective_end(db, store)
+    if _eff_end is not None and (not sub_end_str or _eff_end > (_ss.parse_dt(sub_end) or datetime.min)):
+        sub_end_str = _eff_end.strftime("%d %b %Y")
+    _eff_status = _ss.effective_status(store.get("status", "draft"), _eff_end)
     deal_count = db.deals.count_documents({"store_id": sid, "status": "active"}) \
         if "deals" in db.list_collection_names() else 0
     paid_sub = db.subscriptions.find_one({"store_id": sid, "status": {"$in": ["paid", "active"]}})
@@ -673,6 +717,12 @@ def update_merchant_store(sid: str, data: dict, m=Depends(get_merchant)):
     # blanking out valid coordinates on purpose". Store location stays
     # independent of the merchant's account location (accounts.city/state)
     # either way.
+    _rules = _store_country_rules(m, data, city=upd.get("city", store.get("city")), phone=upd.get("phone"),
+                                  existing_city=store.get("city"), creating=False)
+    if _rules["phone"]:
+        upd["phone"] = _rules["phone"]
+    if _rules["country"] and not store.get("country"):
+        upd["country"] = _rules["country"]
     lat_supplied = str(upd.get("lat", "")).strip() != ""
     lng_supplied = str(upd.get("lng", "")).strip() != ""
     if lat_supplied or lng_supplied:
@@ -710,8 +760,38 @@ def update_merchant_store(sid: str, data: dict, m=Depends(get_merchant)):
 
 # ───────────── plans / pricing ─────────────
 
+def _optional_account(request: Request):
+    """The signed-in account, or None when there is no valid session (the plans list used to be public)."""
+    try:
+        return get_merchant(request)
+    except HTTPException:
+        return None
+
+
+def _country_plans(ctx: dict) -> list:
+    out = []
+    for p in ctx["prices"]["store_plans"]:
+        if not (p["configured"] and p["active"]):
+            continue
+        out.append({"id": p["id"], "label": p["label"], "price": p["price"], "gst_percent": ctx["tax_percent"],
+                    "gst_amount": p["tax_amount"], "total": p["total"], **_cc.labels(ctx)})
+    if not out:
+        raise HTTPException(409, {"code": "price_not_configured", "message": f"Store plans are not set up for {ctx['name']} yet."})
+    return out
+
+
 @router.get("/plans")
-def get_plans():
+def get_plans(request: Request):
+    # Plans are priced per COUNTRY and the country is only known from a signed-in account. With no valid session there is no verified country,
+    # so Indian prices are not shown (an international visitor must never see - or be charged - India's plans). A signed-in India (or legacy)
+    # account gets the existing response below, unchanged.
+    _acct = _optional_account(request)
+    if _acct is None:
+        raise HTTPException(401, {"code": "country_context_required",
+                                  "message": "Please sign in to see the plans for your country."})
+    _ctx = _cc.resolve(_acct)                     # None for India -> the existing response below, unchanged
+    if _ctx:
+        return _country_plans(_ctx)
     doc  = db.pricing.find_one({}) or {}
     gst  = doc.get("gst_percent", 18)
     base = doc.get("plans", [
@@ -749,6 +829,12 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
         {"id": "6months",  "label": "6 Months",  "price": 2299},
         {"id": "12months", "label": "12 Months", "price": 3999},
     ])}
+    ctx = _cc.resolve(m)                          # None = India: everything below runs exactly as before
+    if ctx:
+        gst = ctx["tax_percent"]
+        plans_map = {p["id"]: p for p in ctx["prices"]["store_plans"] if p["configured"] and p["active"]}
+    _cur = ctx["currency_code"] if ctx else "INR"
+    _lab = _cc.labels(ctx)
     if plan not in plans_map: raise HTTPException(400, "Invalid plan")
 
     price = plans_map[plan]["price"]
@@ -756,13 +842,14 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
     # ── Discount code (backend-authoritative; discount applied to pre-tax
     # price first, then GST calculated on the discounted taxable amount) ──
     discount_code = data.get("discount_code")
-    disc = _resolve_discount(discount_code, "STORE", price)
+    disc = _resolve_discount(discount_code, "STORE", price, _cur)
     discount_amount = disc["discount_amount"]
 
     taxable_amount = max(0.0, round(price - discount_amount, 2))
     gst_amt     = round(taxable_amount * gst / 100, 2)
     total       = round(taxable_amount + gst_amt, 2)
-    total_paise = int(total * 100)
+    _cc.check_min_payable(ctx, total, bool(disc["code"]))
+    total_paise = _cc.to_minor(total, _cur) if ctx else int(total * 100)
 
     from_date = datetime.strptime(from_date_str, "%Y-%m-%d")
     end_date  = from_date + timedelta(days=plan_days(plan))
@@ -792,6 +879,7 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
             "created_at":       datetime.utcnow(),
             "paid_at":          datetime.utcnow(),
             "free_activation":  True,
+            **_lab,
         }
         sub_result = db.subscriptions.insert_one(sub_doc)
         sub_id = str(sub_result.inserted_id)
@@ -825,6 +913,7 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
             "from_date":       from_date,
             "end_date":        end_date,
             "created_at":      datetime.utcnow(),
+            **_lab,
         })
         _log_tx(_mid(m), "subscription",
                 f"Free plan activated for '{store_doc.get('store_name','')}' — {plan}",
@@ -851,6 +940,7 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
             "discount_value":  disc["discount_value"],
             "discount_amount": discount_amount,
             "original_amount": price,
+            **_lab,
         }
 
     # ── Razorpay integration ──
@@ -863,13 +953,19 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
 
     rp_order_id = None
     pay_mode    = "manual"   # fallback: admin confirms payment manually
+    manual_reason = None
+    if ctx:                  # another country: Razorpay only if this currency is enabled; otherwise the manual path, with the reason
+        _route = _cc.payment_route(_cur, bool(rp_configured), total_paise)
+        manual_reason = _route["manual_reason"]
+        if _route["mode"] != "razorpay":
+            rp_configured = False
 
     if rp_configured:
         try:
             rp_res = _razorpay_request(
                 "POST", "/v1/orders",
                 auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET),
-                json_data={"amount": total_paise, "currency": "INR",
+                json_data={"amount": total_paise, "currency": _cur,
                            "receipt": f"OF_{store_id[:8]}_{plan}",
                            "notes":   {"store_id": store_id, "plan": plan}},
                 timeout=8,
@@ -878,7 +974,11 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
                 rp_data = rp_res.json()
             except Exception:
                 rp_data = {}
-            if "id" in rp_data:
+            if "id" in rp_data and ctx and not _cc.gateway_order_matches(rp_data, total_paise, _cur):
+                # another country: Razorpay answered with a different amount/currency than OffrO calculated - never hand that order to the app
+                pay_mode = "manual"
+                manual_reason = "gateway_amount_mismatch"
+            elif "id" in rp_data:
                 rp_order_id = rp_data["id"]
                 pay_mode    = "razorpay"
             else:
@@ -916,6 +1016,7 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
         # is exactly that pre-tax discounted subtotal.
         "final_amount":       taxable_amount,
         "created_at":         datetime.utcnow(),
+        **_lab,
     }
     sub_result = db.subscriptions.insert_one(sub_doc)
 
@@ -927,6 +1028,7 @@ def initiate_subscription(data: dict, m=Depends(get_merchant)):
         "razorpay_key":       RAZORPAY_KEY_ID if rp_configured else None,
         "amount":             total_paise,
         "amount_display":     total,
+        **_lab, "manual_reason": manual_reason,
         "plan_label":         plans_map[plan]["label"],
         "from_date":          from_date_str,
         "end_date":           end_date.strftime("%Y-%m-%d"),
@@ -953,7 +1055,7 @@ def verify_payment(data: dict, m=Depends(get_merchant)):
     payment_id = data.get("razorpay_payment_id")
     signature  = data.get("razorpay_signature")
     store_id   = data.get("store_id")
-    if not all([order_id, payment_id, signature, store_id]):
+    if not all([order_id, payment_id, signature, store_id]) or not all(isinstance(v, str) for v in (order_id, payment_id, signature, store_id)):
         raise HTTPException(400, "Missing payment fields")
 
     # Verify Razorpay signature
@@ -964,8 +1066,22 @@ def verify_payment(data: dict, m=Depends(get_merchant)):
     if not hmac.compare_digest(expected, signature):
         raise HTTPException(400, "Payment signature mismatch")
 
-    sub = db.subscriptions.find_one({"razorpay_order_id": order_id})
-    if not sub: raise HTTPException(404, "Subscription record not found")
+    mid = _mid(m)
+    # The subscription is found by its Razorpay order id AND the authenticated merchant: another merchant's order id (or a replayed
+    # payment) is indistinguishable from a missing record.
+    sub = db.subscriptions.find_one({"razorpay_order_id": order_id, "merchant_id": mid})
+    if not sub or not sub.get("razorpay_order_id") or str(sub["razorpay_order_id"]) != order_id:
+        raise HTTPException(404, "Subscription record not found")
+    # The store is the one the subscription was created for (the client's store_id is only compared) and must be this merchant's.
+    if str(sub.get("store_id") or "") != store_id:
+        raise HTTPException(400, "This payment belongs to a different store.")
+    try:
+        store_oid = ObjectId(store_id)
+    except Exception:
+        raise HTTPException(400, "Invalid store ID")
+    store_chk = db.stores.find_one({"_id": store_oid})
+    if not store_chk or str(store_chk.get("merchant_id") or "") != str(mid):
+        raise HTTPException(404, "Store not found")
     # IDEMPOTENCY GUARD: already paid → return existing invoice, never double-insert
     if sub.get("status") == "paid":
         existing_inv = db.invoices.find_one({"razorpay_payment_id": sub.get("razorpay_payment_id","")})
@@ -974,15 +1090,27 @@ def verify_payment(data: dict, m=Depends(get_merchant)):
             "invoice_no":   sub.get("invoice_no", existing_inv.get("invoice_no","") if existing_inv else ""),
             "store_status": "waiting_approval",
         }
+    if sub.get("status") != "pending":
+        raise HTTPException(409, "This subscription is not awaiting payment.")
+    # Mode separation: a manual-mode order is never completed by a Razorpay verification, and a zero-payable one never involves Razorpay.
+    if sub.get("pay_mode") == "manual":
+        raise HTTPException(409, {"code": "manual_payment_pending",
+                                  "message": "This subscription is awaiting manual payment confirmation. It cannot be verified as a Razorpay payment."})
+    if sub.get("pay_mode") == "free" or _order_payable_is_exactly_zero(sub):
+        raise HTTPException(400, "This subscription does not need payment. Use free activation.")
 
-    db.subscriptions.update_one({"_id": sub["_id"]}, {"$set": {
+    # Atomic claim: of two concurrent verifications only one moves pending -> paid, creates the invoice and counts the discount.
+    claimed = db.subscriptions.update_one({"_id": sub["_id"], "merchant_id": mid, "status": "pending"}, {"$set": {
         "status":             "paid",
         "razorpay_payment_id": payment_id,
         "paid_at":            datetime.utcnow(),
     }})
+    if claimed.modified_count != 1:
+        cur = db.subscriptions.find_one({"_id": sub["_id"]}) or {}
+        return {"message": "✅ Payment already verified.", "invoice_no": cur.get("invoice_no", ""), "store_status": "waiting_approval"}
     # Payment just succeeded — count discount usage exactly once, here.
     _mark_discount_used(sub.get("discount_code"))
-    db.stores.update_one({"_id": ObjectId(store_id)}, {"$set": {
+    db.stores.update_one({"_id": store_oid, "merchant_id": store_chk.get("merchant_id")}, {"$set": {
         "status":              "waiting_approval",
         "subscription_plan":   sub["plan"],
         "subscription_start":  sub["from_date"],
@@ -1015,6 +1143,7 @@ def verify_payment(data: dict, m=Depends(get_merchant)):
         "end_date":           sub["end_date"],
         "razorpay_payment_id": payment_id,
         "created_at":         datetime.utcnow(),
+        **_cc.stamp(sub),
     })
 
     _log_tx(_mid(m), "subscription",
@@ -1028,27 +1157,82 @@ def verify_payment(data: dict, m=Depends(get_merchant)):
         "store_status":  "waiting_approval",
     }
 
+# ───────────── free-activation / payment-mode guards ─────────────
+def _order_payable_is_exactly_zero(rec: dict) -> bool:
+    """True ONLY when every server-stored payable figure of a subscription / banner order is exactly 0 and the total is present.
+    Anything else - a positive amount, a negative amount, a missing or non-numeric total - is NOT free (fail closed). A stored amount is
+    never rounded down to zero: the figures were calculated and rounded on the server when the order was created, and are compared as stored."""
+    rec = rec or {}
+    if rec.get("total") is None:
+        return False
+    for key in ("total", "amount_paise", "final_amount", "gst", "gst_amount"):
+        val = rec.get(key)
+        if val is None:
+            continue
+        try:
+            if float(val) != 0.0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _payment_required(what: str) -> HTTPException:
+    return HTTPException(400, {"code": "payment_required", "message": f"Payment is required for this {what}. It cannot be activated as a free order."})
+
+
 @router.post("/subscribe/free")
 def activate_free_subscription(data: dict, m=Depends(get_merchant)):
-    """Activate a 0-price subscription immediately (no payment gateway needed)."""
-    store_id       = data.get("store_id")
-    subscription_id = data.get("subscription_id")
+    """Activate a subscription whose server-calculated payable amount is EXACTLY ZERO (a 100% discount / a free plan).
+
+    Everything is validated BEFORE any status changes or invoice is written: the subscription must be the authenticated merchant's own,
+    its store must be that merchant's store AND the store the subscription was created for (the client's store_id is only compared, never
+    trusted), and the amount stored by the server must be exactly zero. A paid subscription can never be activated here."""
+    store_id        = str(data.get("store_id") or "").strip()
+    subscription_id = str(data.get("subscription_id") or "").strip()
     if not store_id or not subscription_id:
         raise HTTPException(400, "store_id and subscription_id required")
+    try:
+        sub_oid = ObjectId(subscription_id)
+        store_oid = ObjectId(store_id)
+    except Exception:
+        raise HTTPException(400, "Invalid subscription or store ID")
+    mid = _mid(m)
 
-    sub = db.subscriptions.find_one({"_id": ObjectId(subscription_id), "status": "pending"})
-    if not sub:
+    # 1. the subscription must be THIS merchant's (another merchant's is indistinguishable from a missing one)
+    sub = db.subscriptions.find_one({"_id": sub_oid})
+    if not sub or not sub.get("merchant_id") or str(sub.get("merchant_id")) != str(mid):
         raise HTTPException(404, "Subscription not found")
+    # 2. the store sent must be the store the subscription was created for, and must belong to this merchant
+    if str(sub.get("store_id") or "") != store_id:
+        raise HTTPException(400, "This subscription belongs to a different store.")
+    store = db.stores.find_one({"_id": store_oid})
+    if not store or str(store.get("merchant_id") or "") != str(mid):
+        raise HTTPException(404, "Store not found")
 
+    # 3. repeat call for a subscription already activated for free: answer with the existing record, create nothing
+    if sub.get("status") == "paid" and sub.get("free_activation") and _order_payable_is_exactly_zero(sub):
+        return {"message": "✅ Free subscription already activated.", "invoice_no": sub.get("invoice_no", ""),
+                "store_status": store.get("status", "waiting_approval"), "already_processed": True}
+    if sub.get("status") != "pending":
+        raise HTTPException(409, "This subscription is not awaiting activation.")
+
+    # 4. only an exactly-zero payable amount may be activated without payment
+    if not _order_payable_is_exactly_zero(sub):
+        raise _payment_required("subscription")
+
+    # ---- all validation passed: now (and only now) change anything ----
     now = datetime.utcnow()
-    db.subscriptions.update_one({"_id": sub["_id"]}, {"$set": {
-        "status": "paid",
-        "paid_at": now,
-        "free_activation": True,
-    }})
+    claimed = db.subscriptions.update_one(
+        {"_id": sub_oid, "merchant_id": sub.get("merchant_id"), "status": "pending"},
+        {"$set": {"status": "paid", "paid_at": now, "free_activation": True}})
+    if claimed.modified_count != 1:                      # a concurrent request activated it first: never a second invoice
+        cur = db.subscriptions.find_one({"_id": sub_oid}) or {}
+        return {"message": "✅ Free subscription already activated.", "invoice_no": cur.get("invoice_no", ""),
+                "store_status": "waiting_approval", "already_processed": True}
     # This IS the activation for this subscription — count usage exactly once.
     _mark_discount_used(sub.get("discount_code"))
-    db.stores.update_one({"_id": ObjectId(store_id)}, {"$set": {
+    db.stores.update_one({"_id": store_oid, "merchant_id": store.get("merchant_id")}, {"$set": {
         "status":             "waiting_approval",
         "subscription_plan":  sub["plan"],
         "subscription_start": sub["from_date"],
@@ -1057,14 +1241,13 @@ def activate_free_subscription(data: dict, m=Depends(get_merchant)):
 
     invoice_no = f"LS-FREE-{now.strftime('%Y%m%d')}-{str(sub['_id'])[-6:].upper()}"
     db.subscriptions.update_one({"_id": sub["_id"]}, {"$set": {"invoice_no": invoice_no}})  # FIX: keep in sync with invoices collection
-    store_doc  = db.stores.find_one({"_id": ObjectId(store_id)}, {"store_name": 1}) or {}
     db.invoices.insert_one({
         "invoice_no":      invoice_no,
-        "merchant_id":     _mid(m),
+        "merchant_id":     mid,
         "merchant_name":   m.get("name"),
         "merchant_phone":  m.get("phone"),
         "store_id":        store_id,
-        "store_name":      store_doc.get("store_name", ""),
+        "store_name":      store.get("store_name", ""),
         "plan":            sub["plan"],
         "base_price":      sub.get("price", 0),
         "original_amount": sub.get("original_amount", sub.get("price", 0)),
@@ -1079,9 +1262,10 @@ def activate_free_subscription(data: dict, m=Depends(get_merchant)):
         "from_date":       sub["from_date"],
         "end_date":        sub["end_date"],
         "created_at":      now,
+        **_cc.stamp(sub),
     })
-    _log_tx(_mid(m), "subscription",
-            f"Free plan activated for '{store_doc.get('store_name','')}' — {sub['plan']}",
+    _log_tx(mid, "subscription",
+            f"Free plan activated for '{store.get('store_name','')}' — {sub['plan']}",
             amount=0,
             meta={"store_id": store_id, "plan": sub["plan"]})
 
@@ -1115,6 +1299,7 @@ def my_invoices(m=Depends(get_merchant)):
             "from_date":       fd.strftime("%d %b %Y") if isinstance(fd, datetime) else str(fd or ""),
             "end_date":        ed.strftime("%d %b %Y") if isinstance(ed, datetime) else str(ed or ""),
             "created_at":      inv["created_at"].strftime("%d %b %Y") if inv.get("created_at") else "",
+            **_cc.stamp(inv),
         })
     return result
 
@@ -1275,8 +1460,11 @@ def delete_deal(deal_id: str, m=Depends(get_merchant)):
 # ───────────── terms (public read) ─────────────
 
 @router.get("/terms")
-def merchant_terms():
+def merchant_terms(lang: str = ""):
     doc = db.terms.find_one({"type": "merchant"}) or {}
+    if lang and doc.get("content"):      # optional ?lang=: the published translation when there is one, otherwise the same English text
+        from services import legal_documents as _ld
+        return _ld.localize("merchant_terms", doc["content"], lang)
     return {"content": doc.get("content", "Merchant terms and conditions will be posted here.")}
 
 @router.post("/accept-terms")
@@ -1482,12 +1670,13 @@ def get_my_banners(m=Depends(get_merchant)):
 
     # 2. Admin-created banners (promo_sliders) assigned to this merchant
     try:
-        phone_10 = re.sub(r'\D', '', merchant_phone)[-10:] if merchant_phone else ""
+        from utils.phone import owner_key as _ok
+        phone_10 = _ok(merchant_phone) if merchant_phone else ""
         if phone_10:
             for s in db.promo_sliders.find(
                 {"merchant_phone": {"$exists": True, "$ne": ""}}
             ):
-                s_phone_10 = re.sub(r'\D', '', str(s.get("merchant_phone", "")))[-10:]
+                s_phone_10 = _ok(s.get("merchant_phone", ""))
                 if s_phone_10 != phone_10:
                     continue
                 # Skip this promo_sliders entry if it's the live/promoted
@@ -1524,11 +1713,16 @@ def get_my_banners(m=Depends(get_merchant)):
 # ── GET /merchant/banners/pricing  ─────────────────────────────────────────
 @router.get("/banners/pricing")
 def get_banner_pricing_merchant(m=Depends(get_merchant)):
+    ctx = _cc.resolve(m)
+    if ctx:
+        b = _cc.require_section(ctx, "banner", "Banner")
+        return {"price_per_day": float(b["price"]), "gst_pct": ctx["tax_percent"], **_cc.labels(ctx)}
     doc = _pricing_doc()
     gst_pct = float(doc.get("gst_percent", 18))
     return {
         "price_per_day":  float(doc.get("banner_price_per_day", 15)),
         "gst_pct":        gst_pct,
+        **_cc.labels(None),
     }
 
 # ── PATCH /merchant/banners/{bid}/toggle  ──────────────────────────────────
@@ -1554,8 +1748,9 @@ def merchant_toggle_banner(bid: str, m=Depends(get_merchant)):
         raise HTTPException(404, "Banner not found")
 
     # Verify ownership
-    b_phone = re.sub(r'\D', '', str(b.get("merchant_phone", "")))[-10:]
-    m_phone = re.sub(r'\D', '', merchant_phone)[-10:] if merchant_phone else ""
+    from utils.phone import owner_key as _ok
+    b_phone = _ok(b.get("merchant_phone", ""))
+    m_phone = _ok(merchant_phone) if merchant_phone else ""
     if str(b.get("merchant_id","")) != merchant_id and (not m_phone or b_phone != m_phone):
         raise HTTPException(403, "Not your banner")
 
@@ -1608,8 +1803,9 @@ def merchant_update_banner_title(bid: str, data: dict, m=Depends(get_merchant)):
         raise HTTPException(404, "Banner not found")
 
     # Verify ownership (same pattern as merchant_toggle_banner)
-    b_phone = re.sub(r'\D', '', str(b.get("merchant_phone", "")))[-10:]
-    m_phone = re.sub(r'\D', '', merchant_phone)[-10:] if merchant_phone else ""
+    from utils.phone import owner_key as _ok
+    b_phone = _ok(b.get("merchant_phone", ""))
+    m_phone = _ok(merchant_phone) if merchant_phone else ""
     if str(b.get("merchant_id","")) != merchant_id and (not m_phone or b_phone != m_phone):
         raise HTTPException(403, "Not your banner")
 
@@ -1673,7 +1869,7 @@ def create_banner_order(data: dict, m=Depends(get_merchant)):
     # honor it immediately for a better error and no wasted order record.
     early_store_id = (data.get("store_id") or "").strip()
     if early_store_id:
-        _require_active_store(early_store_id, "banner")
+        _require_active_store(early_store_id, "banner", merchant_id=merchant_id)
 
     if days < 1:
         raise HTTPException(400, "days must be ≥ 1")
@@ -1687,19 +1883,26 @@ def create_banner_order(data: dict, m=Depends(get_merchant)):
     doc = _pricing_doc()
     gst_pct       = float(doc.get("gst_percent", 18))
     price_per_day = float(doc.get("banner_price_per_day", 15))
+    ctx = _cc.resolve(m)                          # None = India: unchanged
+    if ctx:
+        price_per_day = float(_cc.require_section(ctx, "banner", "Banner")["price"])
+        gst_pct = ctx["tax_percent"]
+    _cur = ctx["currency_code"] if ctx else "INR"
+    _lab = _cc.labels(ctx)
     base_price    = round(price_per_day * days, 2)
 
     # ── Discount code (backend-authoritative; discount applied to pre-tax
     # base_price first, then GST calculated on the discounted taxable amount) ──
     discount_code = data.get("discount_code")
-    disc = _resolve_discount(discount_code, "BANNERS", base_price)
+    disc = _resolve_discount(discount_code, "BANNERS", base_price, _cur)
     discount_amount = disc["discount_amount"]
     discount_msg    = disc["message"]
 
     final_pre_tax = max(0.0, round(base_price - discount_amount, 2))
     gst_amount    = round(final_pre_tax * gst_pct / 100, 2)
     total         = round(final_pre_tax + gst_amount, 2)
-    amount_paise  = int(total * 100)
+    _cc.check_min_payable(ctx, total, bool(disc["code"]))
+    amount_paise  = _cc.to_minor(total, _cur) if ctx else int(total * 100)
 
     plan_label = f"{days} Day{'s' if days!=1 else ''} Banner"
 
@@ -1731,22 +1934,33 @@ def create_banner_order(data: dict, m=Depends(get_merchant)):
         "status":         "pending",
         "approval_status": "pending",
         "created_at":     datetime.utcnow().isoformat(),
+        **_lab,
     }
     inserted = db.banner_orders.insert_one(order_doc)
     order_id = str(inserted.inserted_id)
 
     rp_order_id    = None
     pay_mode       = "manual"
+    manual_reason  = None
+    _try_rzp = bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+    if ctx:                # another country: Razorpay only when this currency is enabled, else manual with the reason
+        _route = _cc.payment_route(_cur, _try_rzp, amount_paise)
+        manual_reason = _route["manual_reason"]
+        _try_rzp = _route["mode"] == "razorpay"
 
-    if amount_paise > 0 and RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET:
+    if amount_paise > 0 and _try_rzp:
         try:
             rp = _razorpay_request("POST", "/v1/orders",
                 auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET),
-                json_data={"amount": amount_paise, "currency": "INR",
+                json_data={"amount": amount_paise, "currency": _cur,
                            "receipt": f"bnr_{order_id[:8]}"})
             rp_data = rp.json() if hasattr(rp, 'json') else {}
             rp_order_id = rp_data.get("id")
-            if rp_order_id:
+            if rp_order_id and ctx and not _cc.gateway_order_matches(rp_data, amount_paise, _cur):
+                rp_order_id = None
+                pay_mode = "manual"
+                manual_reason = "gateway_amount_mismatch"
+            elif rp_order_id:
                 pay_mode = "razorpay"
             else:
                 pay_mode = "manual"
@@ -1776,40 +1990,54 @@ def create_banner_order(data: dict, m=Depends(get_merchant)):
         "pay_mode":          pay_mode,
         "razorpay_key":      RAZORPAY_KEY_ID,
         "razorpay_order_id": rp_order_id,
+        **_lab, "manual_reason": manual_reason,
     }
 
 # ── POST /merchant/banners/activate-free  ──────────────────────────────────
 @router.post("/banners/activate-free")
 def activate_free_banner(data: dict, m=Depends(get_merchant)):
+    """Submit a banner whose server-calculated payable amount is EXACTLY ZERO (100% discount / free).
+    A pending status alone never qualifies: the stored amount must be zero. All validation happens before any state change."""
     merchant_id = _mid(m)
-    order_id    = data.get("order_id", "")
+    order_id    = str(data.get("order_id") or "").strip()
     title       = data.get("title", "")
     image_url, image_thumb, media_type = _banner_media(data)
+    try:
+        order_oid = ObjectId(order_id)
+    except Exception:
+        raise HTTPException(400, "Invalid order ID")
 
-    order = db.banner_orders.find_one({"_id": ObjectId(order_id), "merchant_id": merchant_id})
+    # the order must be THIS merchant's (another merchant's order is indistinguishable from a missing one)
+    order = db.banner_orders.find_one({"_id": order_oid, "merchant_id": merchant_id})
     if not order:
         raise HTTPException(404, "Order not found")
 
-    # IDEMPOTENCY GUARD: if already submitted → return existing data, never insert twice.
-    # (Mirrors the guard in verify_banner_payment below — prevents double-tap / retry
-    # from creating a second merchant_banners document for the same order, which showed
-    # up in the admin dashboard as a "duplicate" banner: one pending, one approved.)
+    # IDEMPOTENCY GUARD: if already submitted → return existing data, never insert twice (and never a second invoice).
     if order.get("status") in ("submitted", "paid"):
         existing_banner_id = order.get("banner_id", "")
         existing_banner = db.merchant_banners.find_one({"_id": ObjectId(existing_banner_id)}) if existing_banner_id else None
         existing_inv_no = (existing_banner or {}).get("invoice_no", "")
         return {"message": "Banner already activated.", "banner_id": existing_banner_id, "invoice_no": existing_inv_no}
+    if order.get("status") != "pending":
+        raise HTTPException(409, "This banner order is not awaiting activation.")
+
+    # An exactly-zero server-calculated payable is activated as a free banner. A NON-zero order may only be SUBMITTED (never activated,
+    # never marked paid, no invoice) when the server itself assigned it to manual payment when it was created; it then stays pending
+    # until an authorised admin approves it. A Razorpay-mode order, or one with no recorded mode, must be paid through Razorpay.
+    is_free = _order_payable_is_exactly_zero(order)
+    manual_submit = (not is_free) and order.get("pay_mode") == "manual"
+    if not is_free and not manual_submit:
+        raise _payment_required("banner order")
 
     # Read store/city from Flutter payload (Flutter sends these on activation)
     store_id   = (data.get("store_id")   or "").strip()
     store_name = (data.get("store_name") or "").strip()
     city       = (data.get("city")       or "").strip()
-    # BUG FIX: a draft/unsubscribed store must not be able to create a
-    # Banner via a direct API call, even if Flutter's own lock is bypassed.
-    # Checked BEFORE _mark_discount_used below so a rejected attempt never
-    # consumes the discount code's usage count.
-    _require_active_store(store_id, "banner")
-    # Fallback: look up city from store record if not provided directly
+    # a store bound to the order when it was created must be the store being activated
+    if order.get("store_id") and store_id and str(order["store_id"]) != store_id:
+        raise HTTPException(400, "This banner order belongs to a different store.")
+    # draft/unsubscribed or another merchant's store: rejected before anything changes (and before any discount usage is consumed)
+    _require_active_store(store_id, "banner", merchant_id=merchant_id)
     if not city and store_id:
         try:
             st = db.stores.find_one({"_id": ObjectId(store_id)}, {"city": 1})
@@ -1818,6 +2046,26 @@ def activate_free_banner(data: dict, m=Depends(get_merchant)):
         except Exception:
             pass
 
+    # atomic claim: two concurrent calls can never both create a banner + invoice
+    claim = db.banner_orders.update_one(
+        {"_id": order_oid, "merchant_id": merchant_id, "status": "pending", "free_claim": {"$exists": False}},
+        {"$set": {"free_claim": datetime.utcnow().isoformat()}})
+    if claim.modified_count != 1:
+        cur = db.banner_orders.find_one({"_id": order_oid}) or {}
+        bid = cur.get("banner_id", "")
+        b = db.merchant_banners.find_one({"_id": ObjectId(bid)}) if bid else None
+        return {"message": "Banner already activated.", "banner_id": bid, "invoice_no": (b or {}).get("invoice_no", "")}
+    try:
+        return _finish_free_banner(order, order_oid, order_id, merchant_id, m, data, title,
+                                   image_url, image_thumb, media_type, store_id, store_name, city, manual_submit)
+    except Exception:
+        # nothing was created: release the claim so the merchant can retry
+        db.banner_orders.update_one({"_id": order_oid, "status": "pending"}, {"$unset": {"free_claim": ""}})
+        raise
+
+
+def _finish_free_banner(order, order_oid, order_id, merchant_id, m, data, title,
+                        image_url, image_thumb, media_type, store_id, store_name, city, manual_submit=False):
     disc_code = order.get("discount_code")
     # Free activation IS the successful activation — count usage exactly once.
     _mark_discount_used(order.get("discount_code"))
@@ -1868,7 +2116,7 @@ def activate_free_banner(data: dict, m=Depends(get_merchant)):
         "gst_amount":       order.get("gst_amount", 0),
         "total":            order.get("total", 0),
         "final_amount":     order.get("final_amount", order.get("total", 0)),
-        "payment_status":   "free",
+        "payment_status":   "manual_pending" if manual_submit else "free",
         "status":           "pending",
         "approval_status":  "pending",
         "created_at":       datetime.utcnow().isoformat(),
@@ -1876,7 +2124,13 @@ def activate_free_banner(data: dict, m=Depends(get_merchant)):
     res = db.merchant_banners.insert_one(banner)
     db.banner_orders.update_one({"_id": ObjectId(order_id)},
         {"$set": {"status": "submitted", "banner_id": str(res.inserted_id),
-                  "store_id": store_id, "city": city}})
+                  "store_id": store_id, "city": city, **({"manual_payment": True} if manual_submit else {})}})
+    if manual_submit:
+        # Manual payment: NO invoice and NOT paid. The banner waits for the existing admin approval; nothing here touches Razorpay.
+        _log_tx(merchant_id, "banner", f"Banner '{title}' – {order.get('days', 30)} days submitted (manual payment pending)",
+                amount=0, meta={"banner_id": str(res.inserted_id), "manual_payment": True})
+        return {"message": "Banner submitted for review. It will go live after the admin confirms your payment.",
+                "banner_id": str(res.inserted_id), "invoice_no": "", "manual_payment_pending": True}
 
     # Write free invoice for record-keeping
     invoice_no = f"BNR-FREE-{datetime.utcnow().strftime('%Y%m%d')}-{str(res.inserted_id)[-6:].upper()}"
@@ -1904,6 +2158,7 @@ def activate_free_banner(data: dict, m=Depends(get_merchant)):
         "end_date":       order.get("end_date", ""),
         "payment_status": "free",
         "created_at":     datetime.utcnow(),
+        **_cc.stamp(order),
     })
     db.merchant_banners.update_one({"_id": res.inserted_id}, {"$set": {"invoice_no": invoice_no}})
     _log_tx(merchant_id, "banner",
@@ -1912,17 +2167,29 @@ def activate_free_banner(data: dict, m=Depends(get_merchant)):
     return {"message": "Banner submitted for review", "banner_id": str(res.inserted_id), "invoice_no": invoice_no}
 
 def _require_valid_razorpay_payment(order, rp_order_id, rp_payment_id, rp_signature):
-    """Fail-closed Razorpay check for banner / premium-product orders.
-    Orders with a stored razorpay_order_id and amount > 0 MUST present a matching
-    order id, a payment id and a valid signature. Zero-amount / manual orders
-    (no stored razorpay_order_id) keep their existing exemption."""
-    stored_oid = (order or {}).get("razorpay_order_id")
+    """Strict Razorpay-vs-manual separation for banner / product / renewal verification.
+
+    * Exactly-zero payable orders need no payment (free orders never reach Razorpay) -> allowed.
+    * Manual-mode orders (pay_mode "manual", or no Razorpay order was ever created for a non-zero amount) can NEVER be completed by
+      a Razorpay verification call - whatever ids the caller sends. They stay pending for the existing admin/manual approval workflow.
+    * Razorpay-mode orders need the stored Razorpay order id, the same order id in the request, a payment id and a valid
+      HMAC-SHA256 signature over "order_id|payment_id". Anything missing or wrong is rejected.
+    Raises HTTPException; returns None when the payment may be treated as complete."""
+    order = order or {}
     try:
-        paise = float((order or {}).get("amount_paise") or 0)
+        payable = float(order.get("amount_paise") or 0)
+        total = float(order.get("total") or 0)
     except (TypeError, ValueError):
-        paise = 0
-    if not stored_oid or paise <= 0:
+        payable, total = 1.0, 1.0           # unreadable amounts: treat as payable (fail closed)
+    if payable <= 0 and total <= 0 and _order_payable_is_exactly_zero(order):
         return
+    stored_oid = order.get("razorpay_order_id")
+    mode = order.get("pay_mode")
+    if mode == "manual" or not stored_oid:
+        raise HTTPException(409, {"code": "manual_payment_pending",
+                                  "message": "This order is awaiting manual payment confirmation. It cannot be verified as a Razorpay payment."})
+    if mode not in (None, "razorpay"):
+        raise HTTPException(409, "This order cannot be verified as a Razorpay payment.")
     if not RAZORPAY_KEY_SECRET:
         raise HTTPException(503, "Payment verification unavailable")
     if not (isinstance(rp_order_id, str) and isinstance(rp_payment_id, str)
@@ -1965,7 +2232,7 @@ def verify_banner_payment(data: dict, m=Depends(get_merchant)):
     city       = (data.get("city")       or "").strip()
     # BUG FIX: a draft/unsubscribed store must not be able to create a
     # Banner via a direct API call, even if Flutter's own lock is bypassed.
-    _require_active_store(store_id, "banner")
+    _require_active_store(store_id, "banner", merchant_id=merchant_id)
     # Fallback: look up city from store record if not provided directly
     if not city and store_id:
         try:
@@ -2063,6 +2330,7 @@ def verify_banner_payment(data: dict, m=Depends(get_merchant)):
         "razorpay_payment_id": razorpay_payment_id,
         "payment_status":     "paid",
         "created_at":         datetime.utcnow(),
+        **_cc.stamp(order),
     })
     # Update banner record with invoice_no
     db.merchant_banners.update_one({"_id": res.inserted_id}, {"$set": {"invoice_no": invoice_no}})
@@ -2129,6 +2397,7 @@ def get_full_invoices(m=Depends(get_merchant)):
             "total":           inv.get("total", inv.get("amount", 0)),
             "status":          inv.get("status", "paid"),
             "created_at":      _fmt_dt(inv.get("created_at")),
+            **_cc.stamp(inv),
         })
 
     # 2. Fallback: store subscriptions not yet in invoices collection
@@ -2162,6 +2431,7 @@ def get_full_invoices(m=Depends(get_merchant)):
             "total":           sub.get("total", sub.get("amount", 0)),
             "status":          sub.get("status", "paid"),
             "created_at":      _fmt_dt(sub.get("created_at")),
+            **_cc.stamp(sub),
         })
 
     # 3. Fallback: banner invoices not in central invoices
@@ -2186,6 +2456,7 @@ def get_full_invoices(m=Depends(get_merchant)):
             "total":           b.get("total", 0),
             "status":          "paid",
             "created_at":      _fmt_dt(b.get("created_at")),
+            **_cc.stamp(b),
         })
 
     result.sort(key=lambda x: x.get("created_at", ""), reverse=True)
@@ -2216,6 +2487,17 @@ def validate_discount_code(data: dict, m=Depends(get_merchant)):
     code_scope = str(disc.get("applies_to") or "ALL").upper()
     if checkout_scope and checkout_scope in _CHECKOUT_SCOPES and code_scope != "ALL" and code_scope != checkout_scope:
         raise HTTPException(400, f"Code '{code}' is valid but can only be used for {code_scope.title()} checkout, not {checkout_scope.title()}.")
+    _ctx = _cc.resolve(m)                          # the merchant's own country (None = India)
+    _lab = _cc.labels(_ctx)
+    if str(disc.get("type", "VALUE")).upper() != "PERCENTAGE" and str(disc.get("currency") or "INR").upper() != _lab["currency_code"]:
+        raise HTTPException(400, f"Code '{code}' is a fixed-amount code and cannot be used for {_lab['currency_code']} orders. Use a percentage code.")
+    _sym = _lab["currency_symbol"]
+    _pre = data.get("pre_tax_amount")             # optional preview amount from the checkout screen (order creation re-checks authoritatively)
+    if _ctx and _pre is not None:
+        try:
+            _cc.check_min_payable(_ctx, _cc.preview_total(_ctx, disc, float(_pre)), True)
+        except (TypeError, ValueError):
+            pass
     return {
         "code":  code,
         "type":  disc.get("type", "VALUE"),
@@ -2224,7 +2506,7 @@ def validate_discount_code(data: dict, m=Depends(get_merchant)):
         "message": (
             f"Code valid — {disc.get('value', 0):.0f}% off"
             if str(disc.get("type", "VALUE")).upper() == "PERCENTAGE"
-            else f"Code valid — ₹{disc.get('value', 0):.0f} discount applied"
+            else f"Code valid — {_sym}{' ' if _sym.isalpha() else ''}{disc.get('value', 0):.0f} discount applied"
         ),
     }
 
@@ -2251,7 +2533,7 @@ def _is_store_subscription_active(store_id: str) -> bool:
     except Exception:
         return False
 
-def _require_active_store(store_id: str, feature: str):
+def _require_active_store(store_id: str, feature: str, merchant_id=None):
     """BUG FIX — draft/unsubscribed stores must not be able to create a
     Banner or Product. Reuses the SAME store status field/values already
     used everywhere else in this codebase (routers/admin.py's
@@ -2276,6 +2558,8 @@ def _require_active_store(store_id: str, feature: str):
     store = db.stores.find_one({"_id": oid})
     if not store:
         raise HTTPException(404, "Store not found")
+    if merchant_id is not None and str(store.get("merchant_id") or "") != str(merchant_id):
+        raise HTTPException(404, "Store not found")   # not this merchant's store
     if store.get("status") != "active":
         if feature == "banner":
             raise HTTPException(403, "Subscribe your store to create banners.")

@@ -124,8 +124,14 @@ def _normalize_iso_utc(ts):
 
 # =================== PUBLIC STORES LIST ===================
 @router.get("/stores")
-def get_stores(city: str = None, category: str = None):
-    """Public endpoint - Flutter app fetches this"""
+def get_stores(city: str = None, category: str = None, country: str = None):
+    """Public endpoint - Flutter app fetches this.
+    Optional `country` (ISO code, sent by new apps): only stores whose owner account is in that country - the same city name in two
+    countries never mixes. Not sent (older apps / guests): unfiltered, exactly as before. An unsupported code returns []."""
+    from services.owner_country import OwnerCountries as _OC, requested_country as _rc, INVALID as _INV
+    _want_c = _rc(country)
+    if _want_c == _INV:
+        return []
     query = {"status": "active"}
     if city:
         # FIX: escape the city string before using it in $regex — city comes
@@ -153,6 +159,9 @@ def get_stores(city: str = None, category: str = None):
         # Needed by the Home Main Store Card's Open/Closed + hours row.
         "open_time":1,"close_time":1
     }))
+    if _want_c:
+        _oc = _OC()
+        stores = [s for s in stores if _oc.iso(s.get("merchant_id")) == _want_c]
     if not stores:
         return []
 
@@ -170,19 +179,23 @@ def get_stores(city: str = None, category: str = None):
         except Exception: pass
     _sub_query = {"store_id": {"$in": store_ids + _oid_store_ids}}
     _active_subs = set()
+    # Shared rule (services/store_status.py): only PAID/active rows count, and a
+    # subscription is valid through its end date (IST) - the same rule the admin
+    # dashboard and the merchant app use, so all three always agree.
+    from services import store_status as _ss
     for _sub in db.subscriptions.find(_sub_query, {"store_id": 1, "end_date": 1, "status": 1}):
+        if not _ss.counts(_sub.get("status")):
+            continue
         _ed = _sub.get("end_date")
         _sid_str = str(_sub["store_id"])  # str(ObjectId) gives hex; str(str) is a no-op
         if _ed is None:
             # No end_date = perpetual/lifetime subscription — always active
             _active_subs.add(_sid_str)
             continue
-        try:
-            _ed_dt = _ed if isinstance(_ed, _dt) else _dt.fromisoformat(str(_ed).replace("Z",""))
-            if _ed_dt >= _now:
-                _active_subs.add(_sid_str)
-        except Exception:
-            pass
+        if _ss.parse_dt(_ed) is None:
+            continue
+        if not _ss.is_expired(_ed):
+            _active_subs.add(_sid_str)
     # If a store has no subscription record at all it is NOT shown publicly
     stores = [s for s in stores if str(s["_id"]) in _active_subs]
     store_ids = [str(s["_id"]) for s in stores]
@@ -267,6 +280,7 @@ def get_stores(city: str = None, category: str = None):
 # =================== SINGLE STORE ===================
 @router.get("/stores/{store_id}")
 def get_store(store_id: str):
+    from services.owner_country import OwnerCountries as _OwnerCountries
     from fastapi import HTTPException as _HTTPEx
     try:
         store = db.stores.find_one({"_id": ObjectId(store_id)})
@@ -344,6 +358,8 @@ def get_store(store_id: str):
         "open_time":    store.get("open_time", ""),
         "close_time":   store.get("close_time", ""),
         "cost_for_two": store.get("cost_for_two", ""),
+        # additive: the country and display currency of the store's owner (cost for two and the products are priced in it); India: INR / ₹
+        **_OwnerCountries().fields(store.get("merchant_id")),
         "dine_in":      store.get("dine_in", False),
         "is_trending":  store.get("is_trending", False),
         "is_new_in_town": store.get("is_new_in_town", False),
@@ -398,7 +414,7 @@ def _influencer_public_visibility_filter() -> dict:
     }
 
 @router.get("/influencers")
-def get_influencers_public(city: str = None):
+def get_influencers_public(city: str = None, country: str = None):
     """Public endpoint — Home Screen 'City Influencers' section.
     Same city-filter convention as /stores above (escaped regex, case-
     insensitive). Only status=active influencers are ever returned."""
@@ -407,6 +423,14 @@ def get_influencers_public(city: str = None):
         import re as _re
         query["city"] = {"$regex": _re.escape(city.strip()), "$options": "i"}
     docs = list(db.influencers.find(query).sort("created_at", -1))
+    # Optional `country` (new apps): the influencer's country (own field, else account, else phone). Not sent: unchanged.
+    from services.owner_country import OwnerCountries as _OC, requested_country as _rc, INVALID as _INV
+    _want_c = _rc(country)
+    if _want_c == _INV:
+        return []
+    if _want_c:
+        _oc = _OC()
+        docs = [d for d in docs if _oc.influencer_iso(d) == _want_c]
     return [_public_influencer_row(d) for d in docs]
 
 @router.get("/influencers/{influencer_id}")
@@ -681,7 +705,7 @@ CITY_AREAS = {
 
 
 @router.get("/deals/all")
-def get_all_active_deals(city: str = ""):
+def get_all_active_deals(city: str = "", country: str = ""):
     """Return only active store deals (offers) for the Hot Deals screen.
     Products are excluded. Each deal includes store image, name, area, validity.
     """
@@ -714,14 +738,24 @@ def get_all_active_deals(city: str = ""):
     # as before via deal_q's status=="active" and store_q's
     # status=="active" below — only the redundant, inconsistent
     # subscription-freshness pre-filter was removed.
+    from services.owner_country import OwnerCountries as _OC, requested_country as _rc, INVALID as _INV
+    _want_c = _rc(country)          # optional, sent by new apps; not sent = unfiltered as before
+    if _want_c == _INV:
+        return []
     store_q = {"status": "active"}
     if city:
-        store_q["city"] = {"$regex": city, "$options": "i"}
+        import re as _re
+        store_q["city"] = {"$regex": _re.escape(city.strip()), "$options": "i"}   # escaped: a GPS city may hold regex characters
 
     stores_raw = list(db.stores.find(store_q, {
         "store_name": 1, "category": 1, "city": 1, "area": 1, "address": 1, "phone": 1,
-        "image_url": 1, "image_thumb": 1, "_thumb": 1, "image": 1, "images": 1,
+        "image_url": 1, "image_thumb": 1, "_thumb": 1, "image": 1, "images": 1, "merchant_id": 1,
     }))
+    if _want_c:
+        _oc = _OC()
+        stores_raw = [s for s in stores_raw if _oc.iso(s.get("merchant_id")) == _want_c]
+        if not stores_raw:
+            return []
     stores_map = {str(s["_id"]): s for s in stores_raw}
 
     # Step 3: Active deals only (no products)
@@ -794,19 +828,40 @@ def get_all_active_deals(city: str = ""):
 
 # =================== CITIES ===================
 @router.get("/cities")
-def get_cities():
+def get_cities(country: str = None, lang: str = ""):
     """Return list of cities that OFFRO is active in, with optional background image.
     Used by the Flutter home screen hero section to show city imagery.
     Falls back to a default image if no image is configured for the city.
+
+    Optional, additive parameters (a request without them returns exactly what it always did):
+      ?country=SA  only the active cities mapped to that country (ISO code from the country master). A missing/blank value = no
+                   filtering (older apps); a value that is not a supported country returns [] - never another country's cities.
+                   Cities with no country yet are not returned to a country-specific request. The filter is applied here, on the server.
+      ?lang=ar     `display_name` is the city's name in that language (its own translation, else the English name).
+    Every city also carries `id`, `country`, `names` and `display_name`; `name` is always the English/canonical name.
     """
+    from services import cities as _city
+    want = str(country).strip() if country is not None else ""
+    iso = _city.normalize_country(want) if want else None
+    if want and not iso:
+        return []
     DEFAULT_CITY_IMAGE = "https://images.unsplash.com/photo-1477959858617-67f85cf4f1df?w=800&q=80"
     # Query supports both old ("active" bool) and new ("status" string) field formats
-    docs = list(db.cities.find({
+    _q = {
         "$or": [
             {"status": {"$ne": "inactive"}},
             {"active": True, "status": {"$exists": False}},
         ]
-    }).sort("sort_order", 1))
+    }
+    if iso:
+        _q = {"$and": [_q, {"country": iso}]}
+    docs = list(db.cities.find(_q))
+    # Popular cities first (admin's popular_order), then the existing sort_order (ties keep their stored order, as before). With no flagged city the order is
+    # exactly the old one (sort_order ascending; the sort is stable).
+    docs.sort(key=lambda d: (0 if d.get("is_popular") else 1, int(d.get("popular_order") or 0) if d.get("is_popular") else 0,
+                             d.get("sort_order", 0) or 0))
+    if iso and not docs:
+        return []                                   # a country-specific request never falls back to other countries' cities or to store cities
     if docs:
         result = []
         for d in docs:
@@ -818,6 +873,13 @@ def get_cities():
                 "slug":       d.get("slug", d.get("name", "").lower()),
                 "image_url":  raw_img,
                 "sort_order": d.get("sort_order", 0),
+                "id":           str(d.get("_id", "")),
+                "country":      d.get("country", "") or "",
+                "names":        d.get("names") if isinstance(d.get("names"), dict) else {},
+                "display_name": _city.display_name(d, lang),
+                "state":         d.get("state", "") or "",
+                "is_popular":    bool(d.get("is_popular")),
+                "popular_order": (d.get("popular_order") if d.get("is_popular") else None),
             })
         return result
     # Fallback: derive cities from active stores
@@ -833,26 +895,87 @@ def get_cities():
             })
     return result
 
+def _city_keys(d: dict) -> set:
+    keys = {str(d.get("name") or "").strip().lower(), str(d.get("slug") or "").strip().lower()}
+    names = d.get("names")
+    if isinstance(names, dict):
+        keys.update(str(v or "").strip().lower() for v in names.values())
+    return {k for k in keys if k}
+
+
+def _store_in_country(store: dict, iso: str) -> bool:
+    """Stores carry no country of their own: it is the owner account's country (no/unparseable country = India, as everywhere)."""
+    try:
+        from utils import countries as _ct
+        acct = None
+        mid = store.get("merchant_id")
+        if mid:
+            try:
+                acct = db.accounts.find_one({"_id": ObjectId(str(mid))})
+            except Exception:
+                acct = None
+        info = _ct.account_country(acct) if acct else None
+        return (info["iso"] if info else "IN") == iso
+    except Exception:
+        return iso == "IN"
+
+
+@router.get("/city-status")
+def get_city_status(city: str = "", country: str = None):
+    """Is `city` inside OffrO's SERVICE AREA (an active city of the City Master, for `country` when given)?
+
+    Used by the app to tell two empty-Home situations apart:
+      supported = true  and no stores -> a city we serve that has no stores yet  -> the Default Store Image
+      supported = false               -> a place outside the service area         -> the No Service Area image/message
+    A name matches an active city by its English name, slug or any translation (case-insensitive), or when the requested text contains that
+    city's name as whole words (a GPS value such as "Riyadh Province"). A country that is not a supported country is never served.
+    When the City Master has no records at all (older installs) the active stores' cities define the service area, as in /cities."""
+    import re as _re
+    from services import cities as _city
+    want = str(country).strip() if country is not None else ""
+    iso = _city.normalize_country(want) if want else None
+    name = " ".join(str(city or "").split()).lower()
+    base = {"city": str(city or "").strip(), "country": iso or ""}
+    if (want and not iso) or not name:
+        return {**base, "supported": False}
+    _q = {"$or": [{"status": {"$ne": "inactive"}}, {"active": True, "status": {"$exists": False}}]}
+    if iso:
+        _q = {"$and": [_q, {"country": iso}]}
+    docs = list(db.cities.find(_q))
+    if iso or docs or db.cities.count_documents({}):
+        keysets = [_city_keys(d) for d in docs]
+    else:                                                    # no City Master at all: the cities of the active stores
+        keysets = [{str(c).strip().lower()} for c in db.stores.distinct("city", {"status": "active"}) if c and str(c).strip()]
+    for ks in keysets:
+        if name in ks:
+            return {**base, "supported": True}
+        for k in ks:
+            if _re.search(r"(?<!\w)" + _re.escape(k) + r"(?!\w)", name):
+                return {**base, "supported": True}
+    # A city that has (or had) stores is a city OffrO serves even when it is missing from / differently spelled in the City Master
+    # or has no country on its City Master record yet; its stores may simply all be expired right now. Only a place with no
+    # store record at all and no City Master match is "outside the service area". Deleted stores / drafts do not count.
+    _sq = {"status": {"$nin": ["deleted", "draft", "rejected"]}}
+    for st in db.stores.find(_sq, {"city": 1, "merchant_id": 1}):
+        sk = str(st.get("city") or "").strip().lower()
+        if not sk or not (sk == name or _re.search(r"(?<!\w)" + _re.escape(sk) + r"(?!\w)", name)):
+            continue
+        if iso and not _store_in_country(st, iso):
+            continue
+        return {**base, "supported": True}
+    return {**base, "supported": False}
+
+
 @router.get("/areas")
-def get_areas(city: str = ""):
-    """Return predefined area list for a given city (case-insensitive)."""
-    city_key = city.strip().lower() if city else ""
-    # Try exact match first
-    if city_key in CITY_AREAS:
-        return {"city": city, "areas": CITY_AREAS[city_key]}
-    # Try partial match
-    for key, areas in CITY_AREAS.items():
-        if city_key in key or key in city_key:
-            return {"city": city, "areas": areas}
-    # Fallback: return areas from DB for this city
-    if city_key:
-        db_areas = db.stores.distinct("area", {"city": {"$regex": city_key, "$options": "i"}, "area": {"$exists": True, "$ne": ""}})
-        if db_areas:
-            return {"city": city, "areas": sorted([a for a in db_areas if a])}
-    return {"city": city, "areas": []}
+def get_areas(city: str = "", country: str = None):
+    """Return predefined area list for a given city (case-insensitive). Optional `country` (older apps send none).
+    A blank city returns an empty list; the city text is escaped; see services/areas.py."""
+    from services import areas as _areas
+    from services.owner_country import requested_country as _rc
+    return {"city": city, "areas": _areas.areas_for(city, CITY_AREAS, _rc(country))}
 
 @router.get("/categories")
-def get_categories():
+def get_categories(lang: str = ""):
     """Return ALL admin-created categories for the Flutter app.
     All active categories are returned regardless of store subscription status.
     The /stores endpoint handles its own subscription filtering separately.
@@ -860,6 +983,7 @@ def get_categories():
       1. Rich: multiple docs each with {name, image_url, icon, subtitle, sort_order}
       2. Legacy: single doc with {categories: ["Grocery","Restaurant",...]}
     """
+    from services import category_names as _cn
     # Schema 1: try rich per-document format first
     rich_cats = list(db.categories.find({"name": {"$exists": True}, "status": {"$ne": "deleted"}}, {"_id":0}).sort("sort_order",1))
     if rich_cats:
@@ -880,6 +1004,9 @@ def get_categories():
                 "icon":       cat.get("icon", "🏪"),
                 "image_url":  safe_img,
                 "sort_order": cat.get("sort_order", 0),
+                # additive: translations ({lang: name}, admin-entered + built-in glossary) and the name in ?lang= (English when none)
+                "names":        _cn.names_for(cat),
+                "display_name": _cn.category_display_name(cat, lang),
             })
         return result
     # Schema 2: legacy single-doc with categories array
@@ -922,53 +1049,79 @@ def get_public_categories_hyphen_alias():
 
 # =================== PUBLIC TERMS ===================
 @router.get("/terms/{type}")
-def get_terms_public(type: str):
+def get_terms_public(type: str, lang: str = ""):
     if type not in ("merchant", "user"):
         from fastapi import HTTPException
         raise HTTPException(status_code=400, detail="type must be merchant or user")
     doc = db.terms.find_one({"type": type}) or {}
-    return {"type": type, "content": doc.get("content", "")}
+    out = {"type": type, "content": doc.get("content", "")}
+    if lang:      # optional ?lang=: the published translation when there is one, otherwise the same English text as before
+        from services import legal_documents as _ld
+        out.update(_ld.localize(_ld.slug_for("terms", type), out["content"], lang))
+    return out
 
 
 # =================== TERMS ===================
 # /terms/{type} handled above
 
-def _nominatim_reverse(lat: float, lng: float) -> dict:
-    """Call Nominatim reverse geocoding and return state/city/area/address."""
+def normalize_geo_lang(lang) -> str:
+    """The app language for geocoding: 'en' or 'ar' only (anything else, or nothing, is 'en'). A regional tag such as 'ar-SA' is 'ar'."""
+    base = str(lang or "").strip().lower().replace("_", "-").split("-")[0]
+    return base if base in ("en", "ar") else "en"
+
+
+def _nominatim_reverse(lat: float, lng: float, lang: str = "en") -> dict:
+    """Call Nominatim reverse geocoding and return state/city/area/address, in the app language ('en' or 'ar').
+    Without accept-language Nominatim answers in the place's local language (Arabic in Saudi Arabia)."""
     import requests as _req, urllib.parse
     try:
         r = _req.get(
-            f"https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lng}&format=json&addressdetails=1",
+            f"https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lng}&format=json&addressdetails=1"
+            f"&accept-language={normalize_geo_lang(lang)}",
             headers={"User-Agent": "OffrO/2.0 (location-based deals app)"},
             timeout=8,
         )
         data = r.json()
         addr = data.get("address", {})
         state   = addr.get("state", "")
-        city    = (addr.get("city") or addr.get("town") or addr.get("county") or addr.get("village") or "")
+        # City: first settlement-level key present, in the long-standing order (unchanged). The key is remembered so a weak one
+        # (town / county / village) can be cross-checked against Google's typed hierarchy below.
+        city_key = next((k for k in ("city", "town", "county", "village") if addr.get(k)), "")
+        city    = addr.get(city_key, "") if city_key else ""
         area    = (addr.get("suburb") or addr.get("neighbourhood") or addr.get("quarter") or addr.get("locality") or "")
         address = data.get("display_name", "")[:250]
-        return {"state": state, "city": city, "area": area, "address": address}
+        # additive: the ISO country code of the place (upper-case; "" when unknown) so an app can tell a location of ANOTHER country
+        out = {"state": state, "city": city, "area": area, "address": address,
+               "country": str(addr.get("country_code") or "").strip().upper()}
+        # Nominatim answers in the LOCAL language for a place with no name in the requested one (OSM often has no name:en for a
+        # neighbourhood), and cannot tell a neighbourhood from a city: Google's typed components correct both. Coordinates/country untouched.
+        from services import geo_names
+        gl = normalize_geo_lang(lang)
+        out = {**out, **geo_names.fix_city_level(out, lat, lng, gl, out["country"], city_key)}
+        return {**geo_names.complete_names(out, lat, lng, gl), "country": out["country"]}
     except Exception:
         return {}
 
 
 @router.get("/reverse-geocode")
-def reverse_geocode_endpoint(lat: float, lng: float):
-    """Reverse geocode lat/lng → state, city, area, address via Nominatim."""
-    result = _nominatim_reverse(lat, lng)
+def reverse_geocode_endpoint(lat: float, lng: float, lang: str = "en"):
+    """Reverse geocode lat/lng → state, city, area, address via Nominatim, in the app language (?lang=en|ar, default en)."""
+    result = _nominatim_reverse(lat, lng, lang)
     if not result:
         return {"error": "Could not resolve location details. Check coordinates and try again."}
     return result
 
 
 @router.get("/policy/{policy_type}")
-def get_policy(policy_type: str):
+def get_policy(policy_type: str, lang: str = ""):
     doc = db.policies.find_one({"type": policy_type}) or {}
     content = doc.get("content", "")
     if not content:
         defaults = {"privacy": _default_privacy(), "refund": _default_refund(), "kyc": _default_kyc()}
         content = defaults.get(policy_type, "")
+    if lang:      # optional ?lang=: the published translation when there is one, otherwise the same English text as before
+        from services import legal_documents as _ld
+        return _ld.localize(_ld.slug_for("policies", policy_type), content, lang)
     return {"content": content}
 
 # =================== SOCIAL LINKS (public) ===================
@@ -1248,8 +1401,11 @@ def validate_discount(body: dict):
 
 # =================== ABOUT US (public) ===================
 @router.get("/about")
-def get_about_public():
+def get_about_public(lang: str = ""):
     doc = db.settings.find_one({"key": "about_us"}) or {}
+    if lang:      # optional ?lang=: the published translation when there is one, otherwise the same English text as before
+        from services import legal_documents as _ld
+        return _ld.localize("about_us", doc.get("content", ""), lang)
     return {"content": doc.get("content", "")}
 
 # =================== PROMO SLIDERS (public - for Flutter app) ===================
@@ -1275,11 +1431,25 @@ def _public_banner_cta(d, store_id):
     return ("store", store_id, store_id)
 
 @router.get("/promo-sliders")
-def get_promo_sliders_public():
-    """Returns active, non-expired merchant banners (promo sliders) for the home screen."""
+def get_promo_sliders_public(country: str = ""):
+    """Returns active, non-expired merchant banners (promo sliders) for the home screen.
+    Optional `country` (sent by new apps): a slider that targets countries (`countries`) is shown only to those; otherwise a merchant's
+    slider follows its owner's country; an admin slider with neither is global. Not sent (older apps / guests): unfiltered, as before."""
     from datetime import datetime as _dt
+    from services import banner_countries as _bc
+    from services.owner_country import OwnerCountries as _OC, requested_country as _rc, INVALID as _INV
     _now = _dt.utcnow()
     docs = list(db.promo_sliders.find({"is_active": True}).sort("sort_order", 1))
+    _want_c = _rc(country)
+    if _want_c:
+        _oc = _OC()
+
+        def _slider_shown(d):
+            if _bc.of(d):
+                return _want_c != _INV and _bc.targets(d, _want_c)
+            _own = _oc.owner_iso_of_banner(d)
+            return True if _own is None else (_want_c != _INV and _own == _want_c)
+        docs = [d for d in docs if _slider_shown(d)]
     # Store names for the Home hero strip (one query for all slides).
     from bson import ObjectId as _OID
     _oids = []
@@ -1346,10 +1516,17 @@ def get_promo_sliders_public():
     return result
 
 @router.get("/admin-banners")
-def get_admin_banners_public():
+def get_admin_banners_public(country: str = ""):
     """Returns active admin banners from the banners collection (Admin Dashboard → Banners module).
-    This is the Home Screen banner section — completely separate from promo_sliders."""
+    This is the Home Screen banner section — completely separate from promo_sliders.
+    Optional `country` (sent by new apps): banners targeted to other countries are left out; a banner with no `countries` (every banner made
+    before targeting, or "All countries") is shown everywhere. Not sent: unfiltered, as before. An unsupported code gets the global ones only."""
+    from services import banner_countries as _bc
+    from services.owner_country import requested_country as _rc, INVALID as _INV
     docs = list(db.admin_banners.find({"is_active": True}).sort("sort_order", 1))
+    _want_c = _rc(country)
+    if _want_c:
+        docs = [d for d in docs if (not _bc.of(d)) or (_want_c != _INV and _bc.targets(d, _want_c))]
     result = []
     for d in docs:
         img = d.get("image_url", "") or d.get("image", "")
@@ -1367,14 +1544,22 @@ def get_admin_banners_public():
 
 # ─── Default Images (fallback for stores/products/offers/cities) ──────────────
 @router.get("/default-images")
-def get_default_images():
+def get_default_images(country: str = ""):
     """Return default/fallback images configured by admin.
-    Supports both legacy string and new array format per field."""
+    Supports both legacy string and new array format per field.
+
+    Optional `?country=SA` (an ISO code from the country master): per category the images mapped to that country are returned when
+    there are any, otherwise the images with no country (All countries); the Service Unavailable screen follows the same rule.
+    Without a (valid) country only the images with no country are returned, so nothing country-specific reaches another country and,
+    when nothing is mapped, the response is exactly what it always was. Always done on the server."""
+    from services import default_images as _di
+    iso = _di.public_country(country)
     doc = db.settings.find_one({"_type": "default_images"})
-    if not doc:
-        return {"store": "", "product": "", "offer": "", "city": "",
+    if not doc and not _di.has_any_variant_for(iso):
+        return {"store": "", "store_images": [], "product": "", "offer": "", "city": "",
                 "merchant_banner": "", "merchant_banner_explore_url": "", "no_service_url": "",
                 "no_service_title": "", "no_service_message": ""}
+    doc, _specific = _di.apply_country(doc or {}, iso)
 
     def _first(val):
         """Return first HTTP URL from string or list."""
@@ -1401,6 +1586,8 @@ def get_default_images():
 
     return {
         "store":            _first(doc.get("store", "")),
+        # additive: ALL usable store images for this country (rotation, like product/city); `store` stays the first one for older apps
+        "store_images":     [u for u in _all_urls(doc.get("store", "")) if not u.startswith("data:video")],
         "product":          _all_urls(doc.get("product", "")),
         "offer":            _first(doc.get("offer", "")),
         "city":             _all_urls(doc.get("city", "")),
@@ -1410,4 +1597,7 @@ def get_default_images():
         "no_service_url":   _ns_val,
         "no_service_title": str(doc.get("no_service_title", "") or ""),
         "no_service_message": str(doc.get("no_service_message", "") or ""),
+        # additive: which country the answer was chosen for ("" = none / unknown) and which categories used a country-specific image
+        "country": iso,
+        "country_specific": _specific,
     }

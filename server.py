@@ -6,7 +6,9 @@ from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
 from routers import admin, users, public, merchant_app, popup_campaigns, webhook, wa_chat, wa_template_test, wa_campaigns, dashboard_auth, maps, smart_link
-from routers import merchant_products, admin_products, public_products, collaborations
+from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
+from routers import translations_admin, translations_public
+from routers import admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
 from database import db
 import base64, io, re, html as _html
 from services.security import cors_origins, SecurityMiddleware
@@ -28,12 +30,14 @@ templates = Jinja2Templates(directory="templates")
 
 # Routers
 app.include_router(merchant_app.router,    prefix="/merchant")
+app.include_router(admin_cities.router,   prefix="/admin")   # Admin -> Cities (multi-country City Master); registered BEFORE admin so its fixed paths win
 app.include_router(admin.router,          prefix="/admin")
 app.include_router(users.router,          prefix="/user")
 app.include_router(public.router)
 app.include_router(public_products.router)   # /products-public, /products/{id}/reviews ... (merchant_products)
 app.include_router(merchant_products.router) # /merchant/products/...
 app.include_router(admin_products.router)    # /admin/products/...
+app.include_router(admin_deals.router)       # /admin/deals/...  (same `deals` collection the merchant + customer apps use)
 app.include_router(collaborations.merchant_router)    # /merchant/collab/...
 app.include_router(collaborations.influencer_router)  # /influencer/opportunities/...
 app.include_router(popup_campaigns.router)
@@ -42,6 +46,14 @@ app.include_router(wa_chat.router, prefix="/admin")  # WhatsApp Live Chat admin 
 app.include_router(wa_template_test.router, prefix="/admin")  # single-recipient template TEST (off unless WHATSAPP_TEMPLATE_TEST_ENABLED=1)
 app.include_router(wa_campaigns.router, prefix="/admin")  # WhatsApp Campaign Manager 2A: permission-gated admin API; sends nothing
 app.include_router(dashboard_auth.router, prefix="/admin")  # RBAC dashboard auth — /admin/auth/*
+app.include_router(translations_admin.router, prefix="/admin")   # Translation module admin API (Phase G): /admin/translations/*
+app.include_router(admin_store_status_diag.router, prefix="/admin")  # TEMPORARY read-only store-status diagnostic (remove after investigation)
+app.include_router(admin_account_edit.router, prefix="/admin")   # Support/Admin account edit: name + OTP-verified number change (Accounts edit permission)
+app.include_router(admin_pending_archive.router, prefix="/admin")   # Payments > Archived Pending Transactions: /admin/payments/archive/* (list + manual delete of ARCHIVED rows only)
+app.include_router(security_audit.router, prefix="/admin")   # READ-ONLY permanent audit trail: GET /admin/security-audit (User Management view)
+app.include_router(admin_pricing.router, prefix="/admin")   # Pricing & Plans module: /admin/pricing-config/* (country-wise prices, tax, reward conversion)
+app.include_router(public_pricing.router)             # read-only country pricing for the apps: /country-pricing/{code}
+app.include_router(translations_public.router)                 # Public read-only translation API (Phase G): /translations/*
 app.include_router(maps.router)
 app.include_router(smart_link.router)  # /open smart link + /.well-known app-link files
 
@@ -332,6 +344,38 @@ def startup():
             print("⚠️  WhatsApp campaign audit indexes skipped (see logs)")
     except Exception as e:
         print(f"⚠️  WhatsApp campaign audit indexes skipped ({type(e).__name__})")
+    # Pricing & Plans module: indexes on NEW collections only (pricing_countries, country_prices, pricing_history). The existing
+    # `pricing` document is not touched at startup.
+    try:
+        from services import pricing_config as _pc
+        _pc.ensure_indexes()
+    except Exception as e:
+        print(f"⚠️  Pricing & Plans indexes skipped ({type(e).__name__})")
+    # D2: used-login-proof markers (NEW, empty collection; TTL 24 h)
+    try:
+        from services import login_proof as _lp_idx
+        _lp_idx.ensure_indexes_safe()
+    except Exception as e:
+        print(f"⚠️  Login proof index skipped ({type(e).__name__})")
+    # Permanent security audit trail (Phase 2, Stage 1): indexes on a NEW, empty collection only; no TTL, nothing purged.
+    try:
+        from services import security_audit as _sec_audit
+        if not _sec_audit.ensure_indexes_safe():
+            print("⚠️  Security audit indexes skipped (see logs)")
+    except Exception as e:
+        print(f"⚠️  Security audit indexes skipped ({type(e).__name__})")
+    try:
+        from services import account_change as _acc_chg
+        _acc_chg.ensure_indexes_safe()      # NEW collection `account_phone_changes` (Support/Admin number-change requests)
+    except Exception as e:
+        print(f"⚠️  Account change indexes skipped ({type(e).__name__})")
+    # Translation module (Phase G): indexes on NEW, empty collections only; nothing is published or changed at startup.
+    try:
+        from services import translations as _tr, translation_audit as _tr_audit
+        if not _tr.ensure_indexes_safe() or not _tr_audit.ensure_indexes_safe():
+            print("⚠️  Translation indexes skipped (see logs)")
+    except Exception as e:
+        print(f"⚠️  Translation indexes skipped ({type(e).__name__})")
     # WhatsApp campaign collections (Phase 2D): indexes only on NEW collections; nothing is processed or sent at startup.
     try:
         from services import wa_campaign_manager as _wa_camp_mgr
@@ -339,6 +383,13 @@ def startup():
             print("⚠️  WhatsApp campaign indexes skipped (see logs)")
     except Exception as e:
         print(f"⚠️  WhatsApp campaign indexes skipped ({type(e).__name__})")
+    # Default Images country mapping (Stage 3): unique indexes on two NEW collections; idempotent, no data touched.
+    try:
+        from services import default_images as _default_images
+        if not _default_images.ensure_indexes_safe():
+            print("⚠️  Default image country indexes skipped (see logs)")
+    except Exception as e:
+        print(f"⚠️  Default image country indexes skipped ({type(e).__name__})")
     # WhatsApp webhook diagnostics (visible, privacy-safe log lines) + template-test delivery status. Passive: registers a
     # status handler only; sends nothing. Kept in its own block so a failure here can never affect the campaign worker setup.
     try:
@@ -356,6 +407,14 @@ def startup():
         _wa_worker.start_worker_if_enabled()
     except Exception as e:
         print(f"⚠️  WhatsApp worker setup skipped ({type(e).__name__})")
+    # Old abandoned PENDING subscriptions (no Razorpay ids) -> archive after PENDING_ARCHIVE_AFTER_DAYS (90); archive purged after
+    # PENDING_ARCHIVE_RETENTION_DAYS (90). Background job; PENDING_ARCHIVE_ENABLED=0 turns it off. Never touches payment processing.
+    try:
+        from services import pending_archive as _pend_archive
+        _pend_archive.ensure_indexes_safe()
+        _pend_archive.start_if_enabled()
+    except Exception as e:
+        print(f"⚠️  pending-transaction archive setup skipped ({type(e).__name__})")
     # Ensure OTP TTL index for auto-expiry of otp_sessions collection
     try:
         from routers.otp_service import _ensure_otp_indexes

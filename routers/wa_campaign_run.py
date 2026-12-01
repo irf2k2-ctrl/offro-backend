@@ -111,13 +111,22 @@ async def run_config(campaign_id: str, request: Request, user: dict = Depends(re
         audit.record("campaign.run_config", admin, outcome="attempt", campaign_id=c["_id"], details={"mode": str(body.get("mode"))[:10]}, strict=True)
     except audit.AuditWriteError:
         raise HTTPException(503, "Could not record the audit entry - nothing was changed.")
+    requested = str(body.get("mode"))[:10]
+    eligible = (c.get("snapshot") or {}).get("eligible")
     try:
         out = W.set_run_config(c, body.get("mode"), body.get("confirm"), admin)
     except M.CampaignError as e:
+        # the "attempt" entry above only says someone tried: this one says it did NOT change anything, and why (a code, no personal data)
+        audit.record("campaign.run_config", admin, outcome="refused", campaign_id=c["_id"],
+                     details={"mode": requested, "reason": e.code, "eligible": eligible})
         raise _fail(e)
     except Exception as e:
+        audit.record("campaign.run_config", admin, outcome="refused", campaign_id=c["_id"],
+                     details={"mode": requested, "reason": "unavailable", "eligible": eligible})
         raise _unavailable(e, "run configuration")
-    return _run_view(out)
+    audit.record("campaign.run_config", admin, outcome="ok", campaign_id=c["_id"],
+                 details={"mode": out["run_config"]["mode"], "eligible": eligible})
+    return {**_run_view(out), "run_config": M.run_config_view(out)}
 
 
 def _control(campaign_id, user, fn, action):

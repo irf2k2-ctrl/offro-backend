@@ -338,7 +338,7 @@
     var ok = await confirmDialog(enabled ? {
       title: 'Turn WhatsApp sending ON?', confirmLabel: 'Turn sending ON', danger: true,
       checkbox: 'I understand this lets scheduled campaigns and test sends reach real phones in this environment.',
-      bodyHtml: '<p>This only flips the runtime switch. The server still requires the environment key, a non-Production environment, consent, and every campaign still needs its own scheduling confirmation.</p>'
+      bodyHtml: '<p>This only flips the runtime switch. The server still requires the environment key (and, in Production, its configured worker permission), consent is checked before every message, and every campaign still needs its own scheduling confirmation.</p>'
     } : {
       title: 'Turn WhatsApp sending OFF?', confirmLabel: 'Turn sending OFF',
       bodyHtml: '<p>All sending stops immediately: running campaigns pause and test sends are refused.</p>'

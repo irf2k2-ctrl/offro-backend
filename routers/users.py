@@ -1,30 +1,39 @@
 from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import JSONResponse
 from database import db
+from services import country_context as _cc
 from bson import ObjectId
 import uuid
 from datetime import datetime
 
-# ── Phone normalisation helper ─────────────────────────────────
-def _phone_variants(raw: str) -> list:
-    p = str(raw).strip().replace(" ", "").replace("-", "")
-    d = p[1:] if p.startswith("+") else p
-    if len(d) == 12 and d.startswith("91"):
-        d = d[2:]
-    elif len(d) == 11 and d.startswith("0"):
-        d = d[1:]
-    last10 = d[-10:] if len(d) >= 10 else d
-    return list({p, f"+91{last10}", f"91{last10}", last10, f"0{last10}"})
+# ── Phone normalisation helpers ────────────────────────────────
+# Thin wrappers over utils.phone (Phase D). The names and signatures are unchanged because merchant_app, admin and server import
+# them. With no `country` they behave as before for Indian numbers (all four legacy formats are still found) but a number that
+# carries another supported country code (+966, +962, +977, +63) is matched by its exact E.164 and is never cut to 10 digits.
+# PHONE_INTL_MODE=legacy restores the old last-10-digit code exactly.
+from utils import phone as _ph
 
-def _normalise_phone(raw: str) -> str:
-    p = str(raw).strip().replace(" ", "").replace("-", "")
-    d = p[1:] if p.startswith("+") else p
-    if len(d) == 12 and d.startswith("91"):
-        d = d[2:]
-    elif len(d) == 11 and d.startswith("0"):
-        d = d[1:]
-    last10 = d[-10:] if len(d) >= 10 else d
-    return f"+91{last10}" if len(last10) == 10 else p
+def _phone_variants(raw: str, country: str = None) -> list:
+    return _ph.account_lookup_keys(raw, country)
+
+def _normalise_phone(raw: str, country: str = None) -> str:
+    r = _ph.register_phone(raw, country)
+    if r.phone:
+        return r.phone
+    return str(raw).strip().replace(" ", "").replace("-", "")     # unresolvable: same fallback as the old code (cleaned input)
+
+def _influencer_phone(value: str) -> str:
+    """Influencer contact phone: the old 10-digit Indian number is stored unchanged; a valid international +E.164 mobile is stored
+    in canonical E.164. Anything else is rejected with the same message as before."""
+    import re as _re
+    v = (value or "").strip()
+    if _re.fullmatch(r"\d{10}", v):
+        return v
+    if _ph.intl_enabled() and v.startswith("+"):
+        r = _ph.parse(v)
+        if r.ok:
+            return r.e164
+    raise HTTPException(400, "Please enter a valid 10-digit mobile number.")
 
 
 router = APIRouter(tags=["Users"])
@@ -53,7 +62,7 @@ def check_phone(data: dict):
     raw_phone = str(data.get("phone", "")).strip()
     if not raw_phone:
         raise HTTPException(status_code=400, detail="Phone is required")
-    variants = _phone_variants(raw_phone)
+    variants = _phone_variants(raw_phone, _ph.request_country(data))
 
     # Primary: unified accounts collection
     acct = db.accounts.find_one({"phone": {"$in": variants}})
@@ -99,8 +108,45 @@ def register_user(data: dict):
     if not raw_phone or not name:
         raise HTTPException(status_code=400, detail="Name and phone are required")
 
-    phone    = _normalise_phone(raw_phone)
-    variants = _phone_variants(raw_phone)
+    # Consent (Terms & Conditions + Privacy Policy + data processing).
+    # Optional for older app builds that do not send it; when present it must be
+    # a real boolean true.  Explicit false / any other value is rejected.
+    consent_given = False
+    if "consent" in data:
+        if data.get("consent") is not True:
+            raise HTTPException(
+                status_code=400,
+                detail="Please accept the Terms & Conditions and Privacy Policy to continue",
+            )
+        consent_given = True
+
+    # WhatsApp promotional-messages consent, carried by the SAME registration checkbox (new wording). It is a separate, explicit
+    # purpose: only a request that sends `whatsapp_consent: true` together with the wording version the app displayed counts.
+    # The `consent` flag alone (older builds) is Terms/Privacy only and NEVER implies WhatsApp consent. The server keeps its own copy
+    # of the wording for the version and rejects a version it does not know. The consent is held on the account as PENDING here and is
+    # written to the WhatsApp consent store (wa_contacts) at the first successful login, i.e. after the customer has completed OTP
+    # for this number - so a mistyped number never receives a marketing opt-in.
+    wa_pending = None
+    if "whatsapp_consent" in data:
+        from services import wa_consent as _wac
+        if data.get("whatsapp_consent") is not True or data.get("consent") is not True:
+            raise HTTPException(
+                status_code=400,
+                detail="Please accept the Terms & Conditions, Privacy Policy and WhatsApp consent to continue",
+            )
+        _ver = str(data.get("consent_version", "")).strip()
+        if _ver not in _wac.REGISTRATION_CONSENT_VERSIONS:
+            raise HTTPException(status_code=400, detail="Please update the OffrO app to register.")
+        wa_pending = {"version": _ver, "text": _wac.REGISTRATION_CONSENT_VERSIONS[_ver],
+                      "accepted_at": datetime.utcnow().isoformat()}
+
+    country  = _ph.request_country(data)
+    _reg     = _ph.register_phone(raw_phone, country)
+    if _ph.intl_enabled() and _reg.error:
+        raise HTTPException(status_code=400, detail="Please enter a valid mobile number for the selected country.")
+    phone    = _reg.phone
+    variants = _phone_variants(raw_phone, country)
+    _pf      = _ph.phone_fields(phone)           # phone_country / phone_e164 - new accounts only
 
     # If an existing account on this phone requested/completed deletion, treat this
     # as a brand-new account: wipe the old record's identity fields and reactivate it
@@ -113,6 +159,7 @@ def register_user(data: dict):
             "name":                name,
             "phone":               phone,
             "phone_variants":      variants,
+            **_pf,
             "city":                city,
             "roles":               ["user"],
             "status":              "active",
@@ -127,8 +174,16 @@ def register_user(data: dict):
             "terms_version":       "1.0",
             "terms_accepted_at":   now,
         }
-        db.accounts.update_one({"_id": existing["_id"]}, {"$set": fresh})
-        db.users.update_one({"phone": {"$in": variants}}, {"$set": fresh}, upsert=True)
+        if consent_given:
+            fresh["consent_accepted"]    = True
+            fresh["consent_accepted_at"] = now
+        db.users.update_one({"phone": {"$in": variants}}, {"$set": dict(fresh)}, upsert=True)   # legacy mirror: no pending WhatsApp consent
+        acct_upd = {"$set": fresh}
+        if wa_pending:
+            fresh["wa_consent_pending"] = wa_pending
+        else:
+            acct_upd["$unset"] = {"wa_consent_pending": ""}      # never carry an old, unactivated consent into the new account
+        db.accounts.update_one({"_id": existing["_id"]}, acct_upd)
         acct_id = str(existing["_id"])
         print(f"[REGISTER] ✅ Re-registered as new account (was {existing.get('status')}): {phone} name={name} id={acct_id}")
         return {"message": "Registered successfully", "account_id": acct_id}
@@ -144,6 +199,7 @@ def register_user(data: dict):
         "name":           name,
         "phone":          phone,
         "phone_variants": variants,
+        **_pf,
         "city":           city,
         "roles":          ["user"],
         "status":         "active",
@@ -155,13 +211,19 @@ def register_user(data: dict):
         "terms_version":  "1.0",
         "terms_accepted_at": now,
     }
+    if consent_given:
+        account["consent_accepted"]    = True
+        account["consent_accepted_at"] = now
+    users_copy = dict(account)                                   # legacy mirror below: no pending WhatsApp consent
+    if wa_pending:
+        account["wa_consent_pending"] = wa_pending
     result = db.accounts.insert_one(account)
     acct_id = str(result.inserted_id)
 
     # Sync to legacy users collection for rollback safety
     db.users.update_one(
         {"phone": phone},
-        {"$setOnInsert": {**account, "account_id": acct_id}},
+        {"$setOnInsert": {**users_copy, "account_id": acct_id}},
         upsert=True,
     )
 
@@ -192,6 +254,8 @@ def get_profile(user=Depends(get_current_user)):
         "profile_image":      user.get("profile_image", ""),
         "terms_version":      user.get("terms_version", ""),
         "terms_accepted_at":  user.get("terms_accepted_at", ""),
+        "consent_accepted":    bool(user.get("consent_accepted", False)),
+        "consent_accepted_at": user.get("consent_accepted_at", ""),
         "merchant_terms_accepted": user.get("merchant_terms_accepted", False),
         # BUG FIX (Round 4 — Bug 3): the account's live, server-authoritative
         # role list — same field create_influencer_profile() does
@@ -245,21 +309,31 @@ def request_account_deletion(data: dict, user=Depends(get_current_user)):
 # ══════════════════════════════════════════════════════════════════════════════
 # WALLET
 # ══════════════════════════════════════════════════════════════════════════════
+def _wallet_reward(user) -> dict:
+    """The reward settings for this account's country (no country on the account = India, as before)."""
+    from services import pricing_config as _pc
+    from utils.countries import account_country
+    return _pc.wallet_reward(account_country(user))
+
+
 @router.get("/wallet")
 def get_wallet(user=Depends(get_current_user)):
     visit   = user.get("visit_points", 0)
     pool    = user.get("pool_points", 0)
-    pricing = db.pricing.find_one({}) or {}
-    rate    = float(pricing.get("conversion_rate", 0.10))
-    min_w   = int(pricing.get("min_withdraw_points", 200))
+    reward  = _wallet_reward(user)
     total   = visit + pool
+    is_inr  = reward["currency_code"] == "INR"
+    rate    = reward["conversion_rate"] if reward["redeemable"] else None
     return {
         "visit_points":       visit,
         "pool_points":        pool,
         "total_points":       total,
-        "conversion_rate":    rate,
-        "min_withdraw_points": min_w,
-        "value_in_rupees":    round(total * rate, 2),
+        # Legacy fields (older apps). They keep their India meaning; for another country they carry no INR amount.
+        "conversion_rate":    rate if rate is not None else 0.0,
+        "min_withdraw_points": reward["voucher_points"] if reward["redeemable"] else 0,
+        "value_in_rupees":    round(total * rate, 2) if (is_inr and rate is not None) else 0.0,
+        # Country reward configuration (Pricing & Plans -> Reward Redemption Points). Never falls back to India for another country.
+        "reward": {**reward, "total_value": round(total * rate, 2) if rate is not None else None},
         "profile_image":      user.get("profile_image", None),
     }
 
@@ -270,7 +344,7 @@ def get_wallet(user=Depends(get_current_user)):
 # Checks accounts collection first (unified), falls back to users/merchants.
 # ══════════════════════════════════════════════════════════════════════════════
 @router.post("/account-login")
-def account_login(data: dict):
+def account_login(data: dict, request: Request):
     """
     Single login for all accounts. No role selection needed.
     Checks accounts collection → falls back to users → merchants.
@@ -280,7 +354,12 @@ def account_login(data: dict):
     if not raw_phone:
         raise HTTPException(status_code=400, detail="Phone is required")
 
-    variants = _phone_variants(raw_phone)
+    variants = _phone_variants(raw_phone, _ph.request_country(data))      # lookup keys only; token/verification logic below is unchanged
+
+    # D2: a phone number alone never yields a session. Needs a verified OTP proof for THIS number (checked with MSG91 by the server), or an
+    # existing session of the same account (switch mode / restore); old apps that send only the phone get HTTP 426. See services/login_proof.py.
+    from services import login_proof as _lp
+    _lp.require_login_proof(request, data, variants)
 
     # ── Primary: unified accounts collection ──
     acct = db.accounts.find_one({"phone": {"$in": variants}})
@@ -331,6 +410,22 @@ def account_login(data: dict):
 
     print(f"[ACCOUNT-LOGIN] ✅ {raw_phone} roles={roles} id={acct_id}")
 
+    # First successful login after a registration that ticked the WhatsApp-consent checkbox: write the consent into the WhatsApp
+    # consent store now. Never blocks or changes the login: any problem is logged (no number) and retried at the next login.
+    _pending = acct.get("wa_consent_pending")
+    if isinstance(_pending, dict) and _pending.get("version"):
+        try:
+            from services import wa_consent as _wac
+            _res = _wac.record_registration_consent(acct.get("phone"), acct_id, _pending.get("version"), _pending.get("accepted_at"))
+            db.accounts.update_one(
+                {"_id": acct["_id"]},
+                {"$unset": {"wa_consent_pending": ""},
+                 "$set": {"whatsapp_consent_version": _pending.get("version"),
+                          "whatsapp_consent_at": _pending.get("accepted_at"),
+                          "whatsapp_consent_result": _res.get("result")}})
+        except Exception as _e:
+            print(f"[ACCOUNT-LOGIN] WhatsApp consent not recorded yet type={type(_e).__name__}")
+
     resp_data = {
         "account_id":     acct_id,
         "user_id":        user_id,
@@ -377,6 +472,36 @@ def _resolve_own_account(user: dict):
         acct = db.accounts.find_one({"phone": {"$in": _phone_variants(user.get("phone", ""))}})
     return acct
 
+def _city_master():
+    from services import city_master as _cm
+    return _cm
+
+
+def _own_country_iso(acct) -> str:
+    """The signed-in account's country (country master, from its phone); '' when it cannot be told."""
+    from utils import countries as _c
+    info = _c.account_country(acct or {})
+    return info["iso"] if info else ""
+
+
+def _check_profile_city(acct, data, existing, new_city, update):
+    """A CHANGED city must belong to the account's country (City Master). An unchanged legacy city never blocks an edit.
+    The app sends `country` (must equal the account's); older builds send none and only a clearly cross-country city is refused."""
+    if new_city == str(existing.get("city") or "").strip():
+        return
+    sent = str(data.get("country") or "").strip().upper()
+    own = _own_country_iso(acct)
+    if sent and own and sent != own:
+        raise HTTPException(400, "Your profile country must be your account's country.")
+    iso = sent or own or str(existing.get("country") or "").upper()
+    if iso:
+        err = _city_master().check_city_in_country(new_city, iso, strict=bool(sent))
+        if err:
+            raise HTTPException(400, err.message)
+    if sent:
+        update["country"] = sent
+
+
 @router.post("/influencer-profile")
 def create_influencer_profile(data: dict, user=Depends(get_current_user)):
     """Create the influencer profile for the AUTHENTICATED account. One
@@ -407,6 +532,17 @@ def create_influencer_profile(data: dict, user=Depends(get_current_user)):
     city = (data.get("city", "") or "").strip()
     if not city:
         raise HTTPException(400, "City is required")
+    # The city must belong to the account's country (City Master). The app sends `country`; it must be the account's own country.
+    # Older app builds send none: the account's country is used and only a city that clearly belongs to another country is refused.
+    _own_iso = _own_country_iso(acct)
+    _sent = str(data.get("country") or "").strip().upper()
+    if _sent and _own_iso and _sent != _own_iso:
+        raise HTTPException(400, "Your profile country must be your account's country.")
+    _iso = _sent or _own_iso
+    if _iso:
+        _err = _city_master().check_city_in_country(city, _iso, strict=bool(_sent))
+        if _err:
+            raise HTTPException(400, _err.message)
     category_str, categories_list = _normalize_influencer_categories(data.get("categories"), data.get("category", ""))
     state = (data.get("state", "") or "").strip()
     # FIX (Issue 2): validate only when the caller actually supplied a
@@ -415,10 +551,7 @@ def create_influencer_profile(data: dict, user=Depends(get_current_user)):
     # Scoped to this influencer-profile endpoint only, per the request.
     raw_phone_input = (data.get("phone", "") or "").strip()
     if raw_phone_input:
-        import re as _re
-        if not _re.fullmatch(r"\d{10}", raw_phone_input):
-            raise HTTPException(400, "Please enter a valid 10-digit mobile number.")
-        phone = raw_phone_input
+        phone = _influencer_phone(raw_phone_input)
     else:
         phone = acct.get("phone", "")
     social_in = data.get("social") or {}
@@ -440,6 +573,7 @@ def create_influencer_profile(data: dict, user=Depends(get_current_user)):
         "phone": phone,
         "account_id": str(acct["_id"]),
         "created_at": now, "updated_at": now,
+        **({"country": _iso} if _sent else {}),
         # ── Influencer Subscription Fee + Payment + Publish ─────────────
         # A brand-new self-service profile always starts UNPAID/draft —
         # this is what makes "Save" (this endpoint) a draft-only action per
@@ -586,6 +720,7 @@ def update_my_influencer_profile(data: dict, user=Depends(get_current_user)):
         new_city = (data["city"] or "").strip()
         if not new_city:
             raise HTTPException(400, "City cannot be empty")
+        _check_profile_city(acct, data, existing, new_city, update)
         update["city"] = new_city
     if "category" in data or "categories" in data:
         category_str, categories_list = _normalize_influencer_categories(data.get("categories"), data.get("category", ""))
@@ -594,9 +729,7 @@ def update_my_influencer_profile(data: dict, user=Depends(get_current_user)):
     if "phone" in data:
         new_phone = (data["phone"] or "").strip()
         if new_phone:
-            import re as _re
-            if not _re.fullmatch(r"\d{10}", new_phone):
-                raise HTTPException(400, "Please enter a valid 10-digit mobile number.")
+            new_phone = _influencer_phone(new_phone)
         update["phone"] = new_phone
     if "social" in data:
         social_in = data.get("social") or {}
@@ -672,6 +805,21 @@ def _influencer_subscription_pricing() -> dict:
     return _influencer_subscription_block(pricing)
 
 
+def _influencer_pricing_for(acct):
+    """(pricing, ctx). India (ctx None): the existing India block, unchanged. Another country: that country's own influencer fee and
+    tax. Not configured -> 409 (never India's fee and never a silent free publish); configured but switched off -> enabled False,
+    which has the same meaning as India's disabled subscription."""
+    ctx = _cc.resolve(acct) if acct else None
+    if not ctx:
+        return _influencer_subscription_pricing(), None
+    inf = ctx["prices"]["influencer"]
+    if not inf["configured"]:
+        raise HTTPException(409, {"code": "price_not_configured", "message": f"Influencer pricing is not set up for {ctx['name']} yet."})
+    fee = float(inf["price"]); pct = ctx["tax_percent"]
+    gst = round(fee * pct / 100, 2)
+    return {"fee": fee, "gst_percent": pct, "gst_amount": gst, "total": round(fee + gst, 2), "enabled": bool(inf["active"])}, ctx
+
+
 @router.get("/influencer-profile/subscription-pricing")
 def get_influencer_subscription_pricing(user=Depends(get_current_user)):
     """Returns the current admin-configured fee/GST/total for the profile
@@ -686,8 +834,9 @@ def get_influencer_subscription_pricing(user=Depends(get_current_user)):
             already_paid = bool(d) and d.get("payment_status", "PAID") == "PAID"
         except Exception:
             pass
-    pricing = _influencer_subscription_pricing()
-    pricing["currency"] = "INR"
+    pricing, _ctx = _influencer_pricing_for(acct)
+    pricing.update(_cc.labels(_ctx))
+    pricing["currency"] = pricing["currency_code"]
     pricing["already_paid"] = already_paid
     return pricing
 
@@ -741,6 +890,7 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
         new_city = (data["city"] or "").strip()
         if not new_city:
             raise HTTPException(400, "City cannot be empty")
+        _check_profile_city(acct, data, existing, new_city, update)
         update["city"] = new_city
     if "category" in data or "categories" in data:
         category_str, categories_list = _normalize_influencer_categories(data.get("categories"), data.get("category", ""))
@@ -749,9 +899,7 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
     if "phone" in data:
         new_phone = (data["phone"] or "").strip()
         if new_phone:
-            import re as _re
-            if not _re.fullmatch(r"\d{10}", new_phone):
-                raise HTTPException(400, "Please enter a valid 10-digit mobile number.")
+            new_phone = _influencer_phone(new_phone)
         update["phone"] = new_phone
     if "social" in data:
         social_in = data.get("social") or {}
@@ -790,7 +938,9 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
     # Step 2 — payment/publish decision. Never trust client-supplied
     # payment/publish state; everything below is derived from the
     # server's own record and the server's own pricing config.
-    pricing = _influencer_subscription_pricing()
+    pricing, ctx = _influencer_pricing_for(acct)
+    _cur = ctx["currency_code"] if ctx else "INR"
+    _lab = _cc.labels(ctx)
 
     if existing.get("payment_status", "PAID") == "PAID":
         # Already paid (rule: one-time payment) — publish/update only.
@@ -821,7 +971,7 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
     # discounted amount, since nothing further executes past this line.
     from routers.merchant_app import _resolve_discount, _mark_discount_used
     discount_code_in = (data.get("discount_code") or "").strip()
-    disc = _resolve_discount(discount_code_in, "INFLUENCER", pricing["fee"])
+    disc = _resolve_discount(discount_code_in, "INFLUENCER", pricing["fee"], _cur)
     discount_amount = disc["discount_amount"]
 
     # Backend computes: base fee → minus discount → taxable amount → plus
@@ -858,11 +1008,11 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
             "base_price": pricing["fee"], "original_amount": pricing["fee"],
             "discount_code": disc["code"], "discount_amount": discount_amount,
             "final_amount": taxable, "gst": gst_amount, "total": total,
-            "created_at": now,
+            "created_at": now, **_lab,
         })
         return {"ok": True, "publish_status": "published", "payment_required": False, "total": total}
 
-    amount_paise = int(round(total * 100))
+    amount_paise = _cc.to_minor(total, _cur) if ctx else int(round(total * 100))
     from routers.merchant_app import _razorpay_request, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET
 
     # ── Reuse a still-valid PAYMENT_PENDING Razorpay order instead of
@@ -876,6 +1026,7 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
     # amount actually charged can never be stale. Never touches an
     # already-PAID profile's behavior (that case already returned above).
     now = datetime.utcnow()
+    manual_reason = None
     existing_pending = db.subscriptions.find_one({
         "entity_type": "influencer",
         "influencer_id": str(oid),
@@ -899,10 +1050,15 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
         # existing merchant subscription/upgrade flows do.
         rp_order_id = None
         pay_mode = "manual"
-        if RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET:
+        _try_rzp = bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+        if ctx:            # another country: Razorpay only when this currency is enabled, else manual with the reason
+            _route = _cc.payment_route(_cur, _try_rzp)
+            manual_reason = _route["manual_reason"]
+            _try_rzp = _route["mode"] == "razorpay"
+        if _try_rzp:
             try:
                 order_data = {
-                    "amount": amount_paise, "currency": "INR",
+                    "amount": amount_paise, "currency": _cur,
                     "receipt": f"infl_{str(oid)[-8:]}",
                     "notes": {"influencer_id": str(oid), "account_id": str(acct["_id"]), "type": "influencer_subscription"},
                 }
@@ -922,7 +1078,7 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
             "base_price": pricing["fee"], "gst_percent": pricing["gst_percent"],
             "discount_code": disc["code"], "discount_amount": discount_amount,
             "gst_amount": gst_amount, "total": total,
-            "currency": "INR",
+            "currency": _cur, **_lab,
             "status": "pending",
             "pay_mode": pay_mode,
             "created_at": now, "updated_at": now,
@@ -955,7 +1111,7 @@ def publish_my_influencer_profile(data: dict, user=Depends(get_current_user)):
         "discount_code": disc["code"],
         "discount_amount": discount_amount,
         "total": total,
-        "currency": "INR",
+        "currency": _cur, **_lab, "manual_reason": manual_reason,
     }
 
 
@@ -1049,7 +1205,7 @@ def verify_influencer_payment(data: dict, user=Depends(get_current_user)):
         "gst": sub.get("gst_amount", 0),
         "total": sub.get("total", 0),
         "razorpay_order_id": order_id, "razorpay_payment_id": payment_id,
-        "created_at": now,
+        "created_at": now, **_cc.stamp(sub),
     })
     db.influencers.update_one({"_id": oid}, {"$set": {
         "payment_status": "PAID", "publish_status": "published",
@@ -1086,9 +1242,9 @@ def validate_influencer_discount_code(data: dict, user=Depends(get_current_user)
     code = (data.get("code") or data.get("discount_code") or "").strip()
     if not code:
         raise HTTPException(400, "Code is required")
-    pricing = _influencer_subscription_pricing()
+    pricing, _ctx = _influencer_pricing_for(_resolve_own_account(user))
     from routers.merchant_app import _resolve_discount
-    disc = _resolve_discount(code, "INFLUENCER", pricing["fee"])
+    disc = _resolve_discount(code, "INFLUENCER", pricing["fee"], _ctx["currency_code"] if _ctx else "INR")
     if not disc["code"]:
         raise HTTPException(400, "Invalid or inactive discount code.")
     taxable = max(0.0, round(pricing["fee"] - disc["discount_amount"], 2))
@@ -1108,31 +1264,74 @@ def validate_influencer_discount_code(data: dict, user=Depends(get_current_user)
     }
 
 
+def _withdraw_amount(raw, default: int) -> int:
+    """The requested points as a whole number >= the country's minimum; anything else is a 422 with a stable code (never a 500).
+    No amount means "the minimum", as before."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    bad = HTTPException(status_code=422, detail={"code": "invalid_amount", "field": "amount",
+                                                 "message": "Enter a whole number of points greater than zero."})
+    if isinstance(raw, bool):
+        raise bad
+    if isinstance(raw, int):
+        n = raw
+    elif isinstance(raw, float):
+        if raw != raw or raw in (float("inf"), float("-inf")) or raw != int(raw):
+            raise bad
+        n = int(raw)
+    elif isinstance(raw, str) and raw.strip().lstrip("+-").isdigit() and raw.strip().isascii():
+        n = int(raw.strip())
+    else:
+        raise bad
+    if n <= 0:
+        raise bad
+    if n < default:
+        raise HTTPException(status_code=422, detail={"code": "amount_below_minimum", "field": "amount",
+                                                     "message": f"The minimum is {default} points per request."})
+    return n
+
+
 @router.post("/wallet/withdraw")
 def withdraw(data: dict, user=Depends(get_current_user)):
-    pricing    = db.pricing.find_one({}) or {}
-    min_withdraw = int(pricing.get("min_withdraw_points", 200))
+    reward     = _wallet_reward(user)
+    if not reward["redeemable"]:
+        raise HTTPException(status_code=409, detail={"code": "reward_not_configured",
+                            "message": "Gift voucher redemption is not available for your country yet."})
+    min_withdraw = int(reward["voucher_points"])
     visit      = user.get("visit_points", 0)
     pool       = user.get("pool_points", 0)
     total      = visit + pool
-    amount     = int(data.get("amount", min_withdraw))
+    amount     = _withdraw_amount(data.get("amount"), min_withdraw)
     if total < min_withdraw:
         raise HTTPException(status_code=400, detail=f"Minimum {min_withdraw} points required. You have {total}.")
     if total < amount:
         raise HTTPException(status_code=400, detail=f"Not enough points. You have {total}.")
-    db.accounts.update_one({"_id": user["_id"]}, {"$set": {"pending_withdraw": True}})
+    # One pending request at a time: fulfilling it (Admin -> Gift Vouchers) clears the flag.
+    pending_msg = {"code": "withdraw_pending", "message": "You already have a gift voucher request being processed."}
+    if db.withdraw_requests.find_one({"user_id": str(user["_id"]), "status": "pending"}):
+        raise HTTPException(status_code=409, detail=pending_msg)
+    claim = db.accounts.update_one({"_id": user["_id"], "pending_withdraw": {"$ne": True}}, {"$set": {"pending_withdraw": True}})
+    if claim.matched_count == 0 and db.withdraw_requests.find_one({"user_id": str(user["_id"]), "status": "pending"}):
+        raise HTTPException(status_code=409, detail=pending_msg)      # a second tap racing the first
     db.withdraw_requests.insert_one({
         "user_id":      str(user["_id"]),
         "user_name":    user.get("name"),
         "phone":        user.get("phone"),
         "email":        user.get("email", ""),
         "points":       amount,
-        "voucher_value": round(amount / 10, 2),
+        "voucher_value": round(amount * reward["conversion_rate"], 2),
+        "country":       reward["country"],
+        "currency_code": reward["currency_code"],
+        "currency_symbol": reward["currency_symbol"],
+        "conversion_rate": reward["conversion_rate"],
+        "voucher_partners": reward["voucher_partners"],
         "status":       "pending",
         "created_at":   datetime.utcnow(),
     })
     return {
-        "message":         "Gift Voucher request submitted! You will receive your Amazon/Flipkart voucher within 3-5 business days.",
+        "message":         ("Gift Voucher request submitted! You will receive your Amazon/Flipkart voucher within 3-5 business days."
+                            if reward["country"] == "IN" else
+                            "Gift Voucher request submitted! You will receive your voucher within 3-5 business days."),
         "remaining_points": total,
     }
 
@@ -1140,6 +1339,54 @@ def withdraw(data: dict, user=Depends(get_current_user)):
 # ══════════════════════════════════════════════════════════════════════════════
 # QR REDEEM  (unchanged)
 # ══════════════════════════════════════════════════════════════════════════════
+_CREDITS = "redemption_credits"     # ids of the redemptions whose credit is currently being applied (per redemption, so concurrent ones never collide)
+
+
+def _credit_redemption(user, user_token, rid, points):
+    """Credit ONE redemption to the account (and the legacy users mirror). Each update is a single atomic write that adds the points AND
+    puts this redemption's id into the `redemption_credits` set, and it only matches while that id is not in the set - so applying the
+    same redemption twice credits once. Other redemptions' ids are untouched, so two concurrent redemptions cannot overwrite each other."""
+    db.accounts.update_one({"_id": user["_id"], _CREDITS: {"$ne": rid}},
+                           {"$inc": {"visit_points": points, "visit_pts": points, "scans": 1}, "$addToSet": {_CREDITS: rid}})
+    # Keep legacy users collection in sync
+    if user.get("user_id"):
+        db.users.update_one({"token": user_token, _CREDITS: {"$ne": rid}},
+                            {"$inc": {"visit_points": points}, "$addToSet": {_CREDITS: rid}})
+
+
+def _undo_redemption(user, user_token, redemption_id, points):
+    """Compensation for POST /user/redeem: take back exactly what THIS redemption credited, then delete its record. Each reversal only
+    matches a document whose `redemption_credits` still contains this redemption's id and removes that id in the same write, so it
+    reverses only a credit that really happened, only once (a repeated rollback matches nothing), and never another redemption's credit."""
+    import logging
+    log = logging.getLogger("offro.redeem")
+    rid = str(redemption_id)
+    steps = (
+        (db.accounts, {"_id": user["_id"], _CREDITS: rid},
+         {"$inc": {"visit_points": -points, "visit_pts": -points, "scans": -1}, "$pull": {_CREDITS: rid}}),
+        (db.users, {"token": user_token, _CREDITS: rid},
+         {"$inc": {"visit_points": -points}, "$pull": {_CREDITS: rid}}),
+    )
+    for coll, flt, upd in steps:
+        try:
+            coll.update_one(flt, upd)
+        except Exception:
+            log.exception("redeem rollback: could not reverse the credit on %s for redemption %s", coll.name, rid)
+    try:
+        db.redemptions.delete_one({"_id": redemption_id})
+    except Exception:
+        log.exception("redeem rollback: could not delete redemption %s", rid)
+
+
+def _settle_redemption(user, user_token, rid):
+    """After a fully successful redemption: drop its id from the in-flight set (best effort - a leftover id is harmless)."""
+    for coll, flt in ((db.accounts, {"_id": user["_id"]}), (db.users, {"token": user_token})):
+        try:
+            coll.update_one({**flt, _CREDITS: rid}, {"$pull": {_CREDITS: rid}})
+        except Exception:
+            pass
+
+
 @router.post("/redeem")
 def redeem_qr(data: dict, request: Request):
     store_id   = data.get("store_id")
@@ -1174,11 +1421,14 @@ def redeem_qr(data: dict, request: Request):
     if recent:
         raise HTTPException(status_code=429, detail="Already redeemed from this store today. Try again tomorrow.")
 
-    db.accounts.update_one({"_id": user["_id"]}, {"$inc": {"visit_points": points_to_add, "visit_pts": points_to_add}})
-    # Keep legacy users collection in sync
-    if user.get("user_id"):
-        db.users.update_one({"token": user_token}, {"$inc": {"visit_points": points_to_add}})
+    # Points and the `scans` counter must exist ONLY for a scan whose redemption is recorded, and the deployment cannot be assumed to
+    # support multi-document transactions (a standalone MongoDB has none), so the order is: (1) record the redemption - if that fails
+    # nothing else has been touched; (2) credit the account(s); (3) if crediting fails, undo it and remove the redemption.
+    # `scans` is the account's QR-scan counter shown in Dashboard > Accounts (before Stage 4 only the one-time migration ever set it).
+    redemption_id = ObjectId()
+    rid = str(redemption_id)
     db.redemptions.insert_one({
+        "_id":         redemption_id,
         "user_id":     user_id,
         "store_id":    store_id,
         "store_name":  store.get("store_name"),
@@ -1186,6 +1436,12 @@ def redeem_qr(data: dict, request: Request):
         "points":      points_to_add,
         "created_at":  datetime.utcnow(),
     })
+    try:
+        _credit_redemption(user, user_token, rid, points_to_add)
+    except Exception:
+        _undo_redemption(user, user_token, redemption_id, points_to_add)
+        raise HTTPException(status_code=500, detail="Could not record the redemption. Nothing was changed - please try again.")
+    _settle_redemption(user, user_token, rid)
     updated = db.accounts.find_one({"_id": user["_id"]}) or db.users.find_one({"_id": user["_id"]})
     return {
         "message":      f"✅ {points_to_add} points added!",
