@@ -38,6 +38,7 @@ import copy
 import json
 import os
 import re
+import uuid
 import threading
 from datetime import datetime, timedelta
 
@@ -127,17 +128,69 @@ def _uri_identity() -> str:
         return ""
 
 
-def identities() -> list:
-    """One-way identities of THIS server's database: from the connected client + database name, and from the configured MongoDB address +
-    database name. At least one valid identity is required, otherwise the operation is REFUSED (the same-database protection is never skipped)."""
-    out = []
+def _uuid_hex(u) -> str:
+    """Hex of a collection UUID as the driver returns it (uuid.UUID, or 16-byte BSON binary). '' for anything else / the nil UUID."""
+    if isinstance(u, uuid.UUID):
+        raw = u.bytes
+    elif isinstance(u, (bytes, bytearray)) and len(u) == 16:
+        raw = bytes(u)
+    else:
+        return ""
+    return "" if raw == bytes(16) else raw.hex()
+
+
+def _collection_uuid() -> str:
+    """The UUID MongoDB assigned to the existing `translation_languages` collection of THIS database ('' when it cannot be read).
+    Read-only: listCollections with a name filter. It never creates a collection and never writes."""
+    try:
+        rows = list(T.db.list_collections(filter={"name": T.LANGS}))
+    except Exception:
+        return ""
+    if len(rows) != 1 or not isinstance(rows[0], dict):
+        return ""
+    info = rows[0].get("info")
+    return _uuid_hex(info.get("uuid")) if isinstance(info, dict) else ""
+
+
+def _db_identity() -> str:
+    """One-way identity of the database ITSELF (not of how this server reaches it): hash of the collection UUID. Two different MongoDB
+    deployments never share it, even behind the same host:port; the same database always returns the same value. '' when unavailable."""
+    u = _collection_uuid()
+    return X.sha256_hex(X.canonical_json({"collection": T.LANGS, "uuid": u})) if u else ""
+
+
+def identity_set() -> dict:
+    """{"db": database identity or "", "hosts": [valid host-based identities]} of THIS server. At least one valid identity is required,
+    otherwise the operation is REFUSED (the same-database protection is never skipped)."""
+    hosts = []
     for fp in (_client_identity(), _uri_identity()):
-        if _valid_fp(fp) and fp not in out:
-            out.append(fp)
-    if not out:
+        if _valid_fp(fp) and fp not in hosts:
+            hosts.append(fp)
+    db_id = _db_identity()
+    db_id = db_id if _valid_fp(db_id) else ""
+    if not hosts and not db_id:
         raise TranslationError("fingerprint_unavailable", 409, "This server's database identity could not be established, so the "
                                "same-database protection cannot run. Nothing was done.")
-    return out
+    return {"db": db_id, "hosts": hosts}
+
+
+def identities() -> list:
+    """All valid identities of this server, the database identity first when available. Refuses when there is none."""
+    ids = identity_set()
+    return ([ids["db"]] if ids["db"] else []) + ids["hosts"]
+
+
+def same_database(pkg: dict, ids: dict) -> tuple:
+    """(is_same, basis). Primary: the database identity, when BOTH the package and this server have one (equal = same, different = different,
+    whatever host:port says). Fallback: the host-based identities, when either side lacks it. Nothing comparable = refused (fail closed)."""
+    pkg_db = pkg.get("source_db_id") or ""
+    if pkg_db and ids["db"]:
+        return pkg_db == ids["db"], "database_id"
+    pkg_hosts = [f for f in pkg["source_fingerprints"] if f != pkg_db]
+    if pkg_hosts and ids["hosts"]:
+        return bool(set(pkg_hosts) & set(ids["hosts"])), "host_fallback"
+    raise TranslationError("fingerprint_unavailable", 409, "The package and this server have no identity of the same kind to compare, so the "
+                           "same-database protection cannot run. Export the package again from Staging. Nothing was done.")
 
 
 # ── required unique index (read-only verification) ─────────────────────────────────────────────────────────────────────────
@@ -283,9 +336,12 @@ def parse_package(raw: bytes, filename: str = "") -> dict:
         scope.append("the key registry must contain app keys only (legal-group keys are not part of this transfer)")
     if scope:
         raise TranslationError("package_out_of_scope", 422, "; ".join(scope))
-    fps = pkg.get("source_fingerprints")
-    if not (_valid_fp(pkg.get("source_fingerprint")) and isinstance(fps, list) and 1 <= len(fps) <= 3 and all(_valid_fp(f) for f in fps)
-            and pkg["source_fingerprint"] in fps):
+    fps, db_id = pkg.get("source_fingerprints"), pkg.get("source_db_id")
+    ok = (_valid_fp(pkg.get("source_fingerprint")) and isinstance(fps, list) and 1 <= len(fps) <= 3 and all(_valid_fp(f) for f in fps)
+          and pkg["source_fingerprint"] in fps)
+    if ok and db_id is not None:                  # optional database identity: valid, listed, and the package's primary identity
+        ok = _valid_fp(db_id) and db_id in fps and pkg["source_fingerprint"] == db_id
+    if not ok:
         raise TranslationError("package_fingerprint_invalid", 422, "The package does not carry a valid source database identity, so it "
                                "cannot be checked against this server. Export it again from Staging.")
     return pkg
@@ -298,7 +354,8 @@ def export_package(lang: str = "ar") -> dict:
     lang = str(lang or "").strip()
     if lang not in ALLOWED_LANGS:
         raise TranslationError("language_not_allowed", 422, "Only Arabic (ar) can be exported with this feature.")
-    ids = identities()                                         # refuses (fail closed) when this server's identity is unknown
+    ids_set = identity_set()                                   # refuses (fail closed) when this server's identity is unknown
+    ids = ([ids_set["db"]] if ids_set["db"] else []) + ids_set["hosts"]
     require_mapping_index()
     if T.db[T.LANGS].find_one({"code": lang}) is None:
         raise TranslationError("unknown_language", 404)
@@ -318,8 +375,10 @@ def export_package(lang: str = "ar") -> dict:
         pkg["tracks"] = list(TRACKS)
         pkg["counts"] = {"languages": len(data["languages"]), "keys": len(data["keys"]), "versions": len(data["versions"])}
         pkg["content_sha256"] = _sha(data)
-        pkg["source_fingerprint"] = ids[0]
+        pkg["source_fingerprint"] = ids[0]              # the database identity when available (the tool's own equality check uses this one)
         pkg["source_fingerprints"] = ids
+        if ids_set["db"]:
+            pkg["source_db_id"] = ids_set["db"]         # a one-way hash of a collection UUID: no host name, user name, password or connection string
         problems = X.validate_package(pkg)
         if problems:
             raise TranslationError("export_invalid", 422, {"problems": problems[:15], "total": len(problems)})
@@ -394,15 +453,19 @@ def _working_copy(pkg: dict, prod_status) -> dict:
 
 
 def _plan(pkg: dict) -> dict:
-    ids = identities()                                 # refuses (fail closed) when this server's identity is unknown
-    if set(pkg["source_fingerprints"]) & set(ids):
+    ids = identity_set()                               # refuses (fail closed) when this server's identity is unknown
+    same, basis = same_database(pkg, ids)
+    if same:
         raise TranslationError("same_database", 409, "This server's database is the same one the package was exported from. Refused.")
+    # The tool compares the package's first identity (source_fingerprint) with the target identity it is given: give it the SAME kind.
+    tool_target = ids["db"] if basis == "database_id" else (ids["hosts"][0] if ids["hosts"] else "")
     cur = T.db[T.LANGS].find_one({"code": LANG})
     prod_status = cur.get("status") if cur else None
     try:
-        plan = X.plan_import(_working_copy(pkg, prod_status), T.db, "production", pkg["source_fingerprint"], ids[0])
+        plan = X.plan_import(_working_copy(pkg, prod_status), T.db, "production", pkg["source_fingerprint"], tool_target)
     except X.TransferError as e:
         raise _refused(e)
+    plan["identity_basis"] = basis
     plan["package_sha256"] = pkg["content_sha256"]    # the tool's own audit entry carries the ORIGINAL package hash
     mapping = _mapping_state(prod_status)
     plan["conflicts"] = list(plan["conflicts"]) + mapping["conflicts"]
@@ -496,9 +559,11 @@ def check_package(raw: bytes, filename: str = "") -> dict:
                                 "existing": mapping["existing"], "action": mapping["action"]},
             "steps": _steps(plan),
             "validation_errors": [], "can_apply": not conflicts,
+            "identity_check": plan.get("identity_basis"),            # "database_id" (collection UUID) or "host_fallback"; never a host name
             "note": "Dry run: nothing was written. Nothing is overwritten or deleted. The kill switch, audit trail and drafts are not transferred.",
             "audit_details": {"package_sha256": pkg["content_sha256"], "conflicts": len(conflicts), "would_insert": would, "bytes": len(raw),
-                              "mapping_action": mapping["action"], "will_activate": panel["will_activate"]},
+                              "mapping_action": mapping["action"], "will_activate": panel["will_activate"],
+                              "identity_check": plan.get("identity_basis")},
             "hash": pkg["content_sha256"],
         }
 
