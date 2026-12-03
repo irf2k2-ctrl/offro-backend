@@ -216,13 +216,16 @@
     setHtml($('trn_banner'), p);
   }
   function tabs() {
-    return [['overview', 'Overview'], ['strings', 'Translations']];
+    var t = [['overview', 'Overview'], ['strings', 'Translations']];
+    // TEMPORARY (remove after the one-time Staging -> Production Arabic transfer): Super Admin only, and only where the server can use it.
+    if (isSA() && (envName() === 'staging' || envName() === 'production') && window.TranslationTransfer) t.push(['transfer', 'Translation Transfer (Temporary)']);
+    return t;
   }
   function renderTabs() {
     setHtml($('trn_tabs'), tabs().map(function (t) {
       return h`<button type="button" class="trn-tab ${t[0] === st.tab ? 'active' : ''}" role="tab" data-act="tab" data-tab="${t[0]}">${t[1]}</button>`;
     }).join(''));
-    ['overview', 'strings'].forEach(function (n) { var p = $('trn_pane_' + n); if (p) p.hidden = n !== st.tab; });
+    ['overview', 'strings', 'transfer'].forEach(function (n) { var p = $('trn_pane_' + n); if (p) p.hidden = n !== st.tab; });
   }
   function selectors(withFilter) {
     var lo = st.langs.map(function (l) { return h`<option value="${l.code}" ${raw(l.code === st.lang ? 'selected' : '')}>${l.name_en} (${l.code})</option>`; }).join('');
@@ -586,6 +589,7 @@
   }
   function paneLoad() {
     if (st.tab === 'overview') renderOverview(); else if (st.tab === 'strings') loadStrings();
+    else if (st.tab === 'transfer' && window.TranslationTransfer) window.TranslationTransfer.render($('trn_pane_transfer'), { environment: envName() });
   }
 
   async function boot(keepTab) {
