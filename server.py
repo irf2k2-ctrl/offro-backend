@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, Redirect
 from routers import admin, users, public, merchant_app, popup_campaigns, webhook, wa_chat, wa_template_test, wa_campaigns, dashboard_auth, maps, smart_link
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
+from routers import translation_transfer   # TEMPORARY one-time Staging -> Production Arabic transfer (remove after use)
 from routers import admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
 from database import db
 import base64, io, re, html as _html
@@ -47,6 +48,7 @@ app.include_router(wa_template_test.router, prefix="/admin")  # single-recipient
 app.include_router(wa_campaigns.router, prefix="/admin")  # WhatsApp Campaign Manager 2A: permission-gated admin API; sends nothing
 app.include_router(dashboard_auth.router, prefix="/admin")  # RBAC dashboard auth — /admin/auth/*
 app.include_router(translations_admin.router, prefix="/admin")   # Translation module admin API (Phase G): /admin/translations/*
+app.include_router(translation_transfer.router, prefix="/admin")  # TEMPORARY Super Admin-only transfer panel API: /admin/translations/transfer/* (remove after use)
 app.include_router(admin_store_status_diag.router, prefix="/admin")  # TEMPORARY read-only store-status diagnostic (remove after investigation)
 app.include_router(admin_account_edit.router, prefix="/admin")   # Support/Admin account edit: name + OTP-verified number change (Accounts edit permission)
 app.include_router(admin_pending_archive.router, prefix="/admin")   # Payments > Archived Pending Transactions: /admin/payments/archive/* (list + manual delete of ARCHIVED rows only)
