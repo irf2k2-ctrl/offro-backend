@@ -1207,3 +1207,164 @@ class TestDuplicateKeyClassification:
             T.set_language_countries("ar", ["IN"], "a1")
         assert e.value.code == "language_mapping_locked"
         assert DB.translation_language_countries.find_one({"lang": "ar"})["countries"] == ["JO", "SA"]
+
+
+# ── V6: database identity from the collection UUID (primary), host-based identity as the fallback ────────────────────────
+UUID_STG, UUID_PRD = "11" * 16, "22" * 16
+
+
+def stub_uuid(monkeypatch, value):
+    monkeypatch.setattr(P, "_collection_uuid", lambda: value)
+
+
+def export_with_uuid(monkeypatch, value):
+    stub_uuid(monkeypatch, value)
+    staged()
+    pkg = export_bytes()["package"]
+    to_production(monkeypatch)
+    return pkg
+
+
+class TestDatabaseIdentity:
+    def test_01_same_host_but_different_database_uuid_is_allowed(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        monkeypatch.setenv("MONGO_URL", URL["staging"])                           # production now has the SAME host:port as staging
+        stub_uuid(monkeypatch, "")
+        assert upload("/check", pkg_bytes(pkg)).json()["detail"]["code"] == "same_database"        # control: without a UUID the host rule refuses
+        stub_uuid(monkeypatch, UUID_PRD)
+        r = upload("/check", pkg_bytes(pkg))
+        assert r.status_code == 200 and r.json()["can_apply"] is True and r.json()["identity_check"] == "database_id"
+        assert run_apply(pkg).status_code == 200 and ar_offer() == JO_SA
+
+    def test_02_same_uuid_is_refused_even_when_the_host_differs(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        stub_uuid(monkeypatch, UUID_PRD)
+        assert upload("/check", pkg_bytes(pkg)).status_code == 200                # a dry run is recorded while the databases differ
+        stub_uuid(monkeypatch, UUID_STG)                                          # URL differs (prd-host), UUID now equal
+        before = snapshot()
+        for r in (upload("/check", pkg_bytes(pkg)), run_apply(pkg)):
+            assert r.status_code == 409 and r.json()["detail"]["code"] == "same_database"
+        assert snapshot() == before
+
+    def test_03_same_uuid_and_same_host_is_refused(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        monkeypatch.setenv("MONGO_URL", URL["staging"])
+        stub_uuid(monkeypatch, UUID_STG)
+        assert upload("/check", pkg_bytes(pkg)).json()["detail"]["code"] == "same_database"
+
+    def test_04_fallback_when_the_package_has_no_database_identity(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, "")                                   # exported where no UUID was readable
+        assert "source_db_id" not in pkg
+        stub_uuid(monkeypatch, UUID_PRD)                                          # this server can read one: the package cannot be compared by it
+        r = upload("/check", pkg_bytes(pkg))
+        assert r.status_code == 200 and r.json()["identity_check"] == "host_fallback"
+        monkeypatch.setenv("MONGO_URL", URL["staging"])
+        assert upload("/check", pkg_bytes(pkg)).json()["detail"]["code"] == "same_database"       # host overlap is still refused
+
+    def test_05_fallback_when_this_server_cannot_read_its_uuid(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        stub_uuid(monkeypatch, "")
+        r = upload("/check", pkg_bytes(pkg))
+        assert r.status_code == 200 and r.json()["identity_check"] == "host_fallback"
+        monkeypatch.setenv("MONGO_URL", URL["staging"])                           # the package's host identities (without the UUID one) overlap
+        assert upload("/check", pkg_bytes(pkg)).json()["detail"]["code"] == "same_database"
+
+    def test_05b_no_usable_identity_at_all_is_refused_and_nothing_comparable_is_refused(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        stub_uuid(monkeypatch, "")
+        monkeypatch.delenv("MONGO_URL")
+        monkeypatch.setattr(P, "_client_nodes", lambda: [])
+        before = snapshot()
+        assert upload("/check", pkg_bytes(pkg)).json()["detail"]["code"] == "fingerprint_unavailable"
+        assert run_apply(pkg).json()["detail"]["code"] == "fingerprint_unavailable"
+        assert snapshot() == before
+        # server has only a UUID identity, package only host identities: nothing comparable -> refused, not allowed
+        stub_uuid(monkeypatch, UUID_PRD)
+        hosts_only = copy.deepcopy(pkg)
+        hosts_only.pop("source_db_id")
+        hosts_only["source_fingerprints"] = [f for f in hosts_only["source_fingerprints"] if f != pkg["source_db_id"]]
+        hosts_only["source_fingerprint"] = hosts_only["source_fingerprints"][0]
+        assert upload("/check", pkg_bytes(hosts_only)).json()["detail"]["code"] == "fingerprint_unavailable"
+
+    def test_06_the_tool_equality_check_still_works_with_the_new_primary_identity(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        assert pkg["source_fingerprint"] == pkg["source_db_id"] and pkg["source_fingerprint"] in pkg["source_fingerprints"]
+        stub_uuid(monkeypatch, UUID_PRD)
+        seen, real = [], X.plan_import
+        monkeypatch.setattr(X, "plan_import", lambda p, db, env, sfp="", tfp="": (seen.append((p["source_fingerprint"], tfp)), real(p, db, env, sfp, tfp))[1])
+        assert upload("/check", pkg_bytes(pkg)).status_code == 200
+        assert seen and seen[0][0] == pkg["source_db_id"] and seen[0][1] == P.identity_set()["db"] and seen[0][0] != seen[0][1]   # same KIND, different value
+        wc = P._working_copy(pkg, None)                                           # and the unmodified tool still refuses equal identities
+        with pytest.raises(X.TransferError, match="same server and database"):
+            real(wc, DB, "production", wc["source_fingerprint"], wc["source_fingerprint"])
+
+    def test_07_export_carries_the_identity_and_no_connection_details(self, monkeypatch):
+        stub_uuid(monkeypatch, UUID_STG)
+        staged()
+        out = export_bytes()
+        text = json.dumps(out, ensure_ascii=False)
+        pkg = out["package"]
+        assert P._valid_fp(pkg["source_db_id"]) and pkg["source_fingerprints"][0] == pkg["source_db_id"] == pkg["source_fingerprint"]
+        assert 1 <= len(pkg["source_fingerprints"]) <= 3
+        for secret in ("stg-host", "prd-host", "pw@", "user:", "mongodb://", UUID_STG):
+            assert secret not in text, secret
+        assert X.validate_package(pkg) == []                                      # the tool still accepts the package
+
+    def test_09_refusal_messages_name_no_host_and_no_uuid(self, monkeypatch):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        stub_uuid(monkeypatch, UUID_STG)
+        text = upload("/check", pkg_bytes(pkg)).text
+        for secret in ("stg-host", "prd-host", "mongodb", UUID_STG, "pw"):
+            assert secret not in text
+
+    @pytest.mark.parametrize("mutate", [
+        lambda p: p.update(source_db_id="zz"),
+        lambda p: p.update(source_db_id="f" * 64),                                  # not listed in source_fingerprints
+        lambda p: p.update(source_db_id=p["source_fingerprints"][1]),                 # listed, but not the package's primary identity
+    ])
+    def test_inconsistent_package_identities_are_refused(self, monkeypatch, mutate):
+        pkg = export_with_uuid(monkeypatch, UUID_STG)
+        bad = copy.deepcopy(pkg)
+        mutate(bad)
+        stub_uuid(monkeypatch, UUID_PRD)
+        r = upload("/check", pkg_bytes(bad))
+        assert r.status_code == 422 and r.json()["detail"]["code"] == "package_fingerprint_invalid"
+
+
+class _FakeDb:
+    """Only list_collections exists: any other access (a write, creating a collection) would raise."""
+    name = "offro_db"
+
+    def __init__(self, rows=None, error=None):
+        self.rows, self.error, self.calls = rows, error, []
+
+    def list_collections(self, *a, **k):
+        self.calls.append((a, k))
+        if self.error:
+            raise self.error
+        return iter(self.rows or [])
+
+
+class TestCollectionUuidReader:
+    def read(self, monkeypatch, db):
+        monkeypatch.setattr(T, "db", db)
+        return P._collection_uuid()
+
+    def test_reads_uuid_forms_with_a_name_filter_and_nothing_else(self, monkeypatch):
+        import uuid as _u
+        from bson.binary import Binary, UuidRepresentation
+        u = _u.UUID("12345678-1234-5678-1234-567812345678")
+        for val in (u, Binary(u.bytes, 4), u.bytes):
+            db = _FakeDb([{"name": T.LANGS, "info": {"uuid": val}}])
+            assert self.read(monkeypatch, db) == u.hex
+            assert db.calls == [((), {"filter": {"name": T.LANGS}})]               # read-only, filtered to the one collection
+
+    @pytest.mark.parametrize("db", [
+        _FakeDb([]), _FakeDb(error=RuntimeError("boom")), _FakeDb([{"name": "x"}]), _FakeDb([{"info": {"uuid": None}}]),
+        _FakeDb([{"info": {"uuid": b"\x00" * 16}}]), _FakeDb([{"info": {"uuid": b"short"}}]),
+        _FakeDb([{"info": {"uuid": b"\x01" * 16}}, {"info": {"uuid": b"\x02" * 16}}])])
+    def test_unavailable_or_unusable_uuid_gives_empty(self, monkeypatch, db):
+        assert self.read(monkeypatch, db) == ""
+
+    def test_the_mock_database_cannot_list_collections_so_it_falls_back(self):
+        assert P._collection_uuid() == "" and P._db_identity() == ""

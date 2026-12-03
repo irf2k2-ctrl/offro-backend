@@ -83,9 +83,19 @@ protection **fails closed** (see below); apply re-plans under a 30-minute databa
 every write phase; one apply at a time; uploads are never stored; audit entries (started + outcome) for export, dry run, apply, mapping set and activation
 contain hashes and counts only. No connection string is read into or returned by the panel; Staging and Production never connect to each other.
 
-Database identity: SHA-256 of host:port list + database name, taken from the connected MongoDB client and from the configured address
-(no credentials). Export, check and apply are refused when no valid identity can be established, when a package lacks a valid source identity,
-or when any identity overlaps.
+Database identity (V6). Two kinds of one-way identity (SHA-256), never containing credentials or host names in the package:
+- **Database identity (primary):** the UUID MongoDB assigned to the existing `translation_languages` collection, read with a read-only `listCollections`
+  call filtered to that name. It identifies the database itself, not how a server reaches it, so two separate Railway MongoDB services never share it
+  even when their host:port or database name look the same (`database.py` hard-codes the database name `offro_db`; `DB_NAME` is not read by the code).
+  Nothing is created or written to obtain it. It is stored in the package as `source_db_id` and is its first/primary `source_fingerprint`.
+- **Host identities (fallback):** hash of the host:port list + database name, from the connected client and from the configured address.
+
+Comparison rule: when BOTH the package and this server have a database identity, only that decides: equal = `same_database` (refused, even if the host
+differs), different = different databases (allowed, even if host:port matches). When either side lacks it (older package, or the server cannot read the
+UUID), the host identities are compared exactly as before (any overlap = `same_database`). If this server has no identity at all, or the package and
+the server have no identity of the same kind to compare, the operation is refused (`fingerprint_unavailable`). The transfer tool's own equality check
+(`plan_import`, unchanged) receives the same kind of identity on both sides. The dry-run report shows `identity_check`: `database_id` or `host_fallback`.
+A package exported before V6 has no database identity: export it again on Staging.
 
 ## Endpoints (Super Admin only)
 `GET /admin/translations/transfer/status` · `POST .../export` (staging) · `POST .../check` (production, multipart `file`) ·
