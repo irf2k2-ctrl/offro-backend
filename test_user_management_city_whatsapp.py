@@ -1,4 +1,4 @@
-"""Feature 3: Administrator > User Management (dashboard staff accounts): country-wise City dropdown + separate WhatsApp number.
+"""Administrator > User Management (dashboard staff accounts): country-wise City MULTI-select (= assigned_cities) + separate WhatsApp number.
 (File name sorts after test_banner_media.py on purpose: tests that import `server` must be collected after it.)
 Run:  python -m pytest test_user_management_city_whatsapp.py -q -W ignore"""
 import os
@@ -70,8 +70,9 @@ class TestCityOptions:
         b = {c["name"] for c in web.get("/admin/auth/cities", headers=H("sa"), params={"country": "IN"}).json()}
         assert a == {"Riyadh", "Jeddah"} and b == {"Mumbai"} and not a & b
 
-    def test_no_country_empty_list_and_country_without_cities_is_handled(self):
-        assert web.get("/admin/auth/cities", headers=H("sa")).json() == []
+    def test_no_country_lists_every_countrys_cities_and_country_without_cities_is_handled(self):
+        r = web.get("/admin/auth/cities", headers=H("sa")).json()
+        assert {(c["name"], c["country"]) for c in r} == {("Riyadh", "SA"), ("Jeddah", "SA"), ("Amman", "JO"), ("Mumbai", "IN")}
         assert web.get("/admin/auth/cities", headers=H("sa"), params={"country": "PH"}).json() == []   # a supported country with no city rows
         DB.cities.delete_many({"country": "JO"})
         assert web.get("/admin/auth/cities", headers=H("sa"), params={"country": "JO"}).json() == []
@@ -91,29 +92,31 @@ class TestCityOptions:
 
 
 class TestCreateAndUpdate:
-    def test_create_saves_city_and_whatsapp_and_keeps_mobile(self):
-        r = create({"country": "SA", "city": "Riyadh", "whatsapp_number": "0501234567"})
+    def test_create_saves_cities_and_whatsapp_and_keeps_mobile(self):
+        r = create({"country": "SA", "assigned_cities": ["Riyadh", "Jeddah"], "whatsapp_number": "0501234567"})
         assert r.status_code == 200, r.text
         u = one()
-        assert u["city"] == "Riyadh" and u["whatsapp_number"] == "+966501234567" and u["country"] == "SA" and u["mobile"] == "9111111111"
+        assert u["assigned_cities"] == ["Riyadh", "Jeddah"] and u["whatsapp_number"] == "+966501234567" and u["country"] == "SA" and u["mobile"] == "9111111111"
+        assert "city" not in u                                                                             # the single City field is gone
         row = next(x for x in web.get("/admin/auth/users", headers=H("sa")).json() if x["mobile"] == "9111111111")
-        assert row["city"] == "Riyadh" and row["whatsapp_number"] == "+966501234567" and row["mobile"] == "9111111111"
+        assert row["assigned_cities"] == ["Riyadh", "Jeddah"] and row["whatsapp_number"] == "+966501234567" and "city" not in row
 
-    def test_whatsapp_with_its_own_country_code_and_india(self):
-        assert create({"country": "SA", "whatsapp_number": "+966 50 123 4567"}).status_code == 200
-        assert one()["whatsapp_number"] == "+966501234567"
-        assert create({"mobile": "9222222222", "country": "IN", "city": "Mumbai", "whatsapp_number": "9876543210"}).status_code == 200
-        assert one("9222222222")["whatsapp_number"] == "+919876543210" and one("9222222222")["city"] == "Mumbai"
+    def test_one_city_and_the_masters_spelling(self):
+        assert create({"country": "SA", "assigned_cities": ["  riyadh "]}).status_code == 200
+        assert one()["assigned_cities"] == ["Riyadh"]
+        assert create({"mobile": "9222222222", "country": "IN", "assigned_cities": ["Mumbai", "Mumbai"], "whatsapp_number": "9876543210"}).status_code == 200
+        assert one("9222222222")["assigned_cities"] == ["Mumbai"] and one("9222222222")["whatsapp_number"] == "+919876543210"
 
     def test_fields_are_optional(self):
         assert create({}).status_code == 200
         u = one()
-        assert u["city"] == "" and u["whatsapp_number"] == ""
+        assert u["assigned_cities"] == [] and u["whatsapp_number"] == ""
 
     @pytest.mark.parametrize("body,code", [
-        ({"country": "SA", "city": "Amman"}, "city_country_mismatch"),         # a city of another country
-        ({"country": "SA", "city": "Nowhere City"}, "city_not_in_country"),
-        ({"city": "Riyadh"}, "city_requires_country"),
+        ({"country": "SA", "assigned_cities": ["Amman"]}, "city_country_mismatch"),         # a city of another country
+        ({"country": "SA", "assigned_cities": ["Riyadh", "Nowhere City"]}, "city_not_in_country"),
+        ({"assigned_cities": ["Nowhere City"]}, "invalid_city"),
+        ({"assigned_cities": "Riyadh"}, "invalid_cities"),
         ({"country": "SA", "whatsapp_number": "12"}, "invalid_whatsapp_number"),
         ({"country": "SA", "whatsapp_number": "+919876543210"}, "invalid_whatsapp_number"),   # another country's number
         ({"whatsapp_number": "501234567"}, "invalid_whatsapp_number"),                       # bare number, no country
@@ -123,65 +126,79 @@ class TestCreateAndUpdate:
         r = create(body)
         assert r.status_code == 422 and r.json()["detail"]["code"] == code and one() is None
 
-    def test_update_city_and_whatsapp_without_touching_the_login_mobile(self):
-        create({"country": "SA", "city": "Riyadh"})
+    def test_without_a_country_any_master_city_is_accepted(self):
+        assert create({"assigned_cities": ["Riyadh", "Mumbai"]}).status_code == 200
+        assert one()["assigned_cities"] == ["Riyadh", "Mumbai"]
+
+    def test_all_cities_marker(self):
+        assert create({"assigned_cities": ["*", "Riyadh"]}).status_code == 200
+        assert one()["assigned_cities"] == ["*"]
+
+    def test_update_cities_and_whatsapp_without_touching_the_login_mobile(self):
+        create({"country": "SA", "assigned_cities": ["Riyadh"]})
         uid = str(one()["_id"])
-        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"city": "Jeddah", "whatsapp_number": "0551234567", "country": "SA"})
+        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"assigned_cities": ["Jeddah", "Riyadh"], "whatsapp_number": "0551234567", "country": "SA"})
         assert r.status_code == 200, r.text
         u = one()
-        assert u["city"] == "Jeddah" and u["whatsapp_number"] == "+966551234567" and u["mobile"] == "9111111111" and u["pin"]
+        assert u["assigned_cities"] == ["Jeddah", "Riyadh"] and u["whatsapp_number"] == "+966551234567" and u["mobile"] == "9111111111" and u["pin"]
         assert DB.dashboard_users.count_documents({"mobile": "9111111111"}) == 1
+        assert web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"assigned_cities": []}).status_code == 200 and one()["assigned_cities"] == []
 
-    def test_changing_the_country_needs_a_city_of_the_new_country(self):
-        create({"country": "SA", "city": "Riyadh"})
+    def test_changing_the_country_needs_cities_of_the_new_country(self):
+        create({"country": "SA", "assigned_cities": ["Riyadh"]})
         uid = str(one()["_id"])
-        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "JO"})                      # city left unchanged
+        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "JO"})                      # cities left unchanged
         assert r.status_code == 422 and r.json()["detail"]["code"] == "city_country_mismatch" and one()["country"] == "SA"
-        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "JO", "city": "Riyadh"})
+        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "JO", "assigned_cities": ["Riyadh"]})
         assert r.status_code == 422 and one()["country"] == "SA"
-        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "JO", "city": "Amman"})
-        assert r.status_code == 200 and one()["city"] == "Amman" and one()["country"] == "JO"
-        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "SA", "city": ""})        # cleared on change is fine
-        assert r.status_code == 200 and one()["city"] == "" and one()["country"] == "SA"
+        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "JO", "assigned_cities": ["Amman"]})
+        assert r.status_code == 200 and one()["assigned_cities"] == ["Amman"] and one()["country"] == "JO"
+        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "SA", "assigned_cities": []})        # cleared on change is fine
+        assert r.status_code == 200 and one()["assigned_cities"] == [] and one()["country"] == "SA"
 
     def test_an_unchanged_old_value_never_blocks_a_save(self):
-        create({"country": "SA", "city": "Riyadh"})
+        create({"country": "SA", "assigned_cities": ["Riyadh"]})
         DB.cities.delete_many({})                                                                         # the master changed afterwards
         uid = str(one()["_id"])
-        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "SA", "city": "Riyadh", "designation": "Lead"})
-        assert r.status_code == 200 and one()["designation"] == "Lead" and one()["city"] == "Riyadh"
+        r = web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"country": "SA", "assigned_cities": ["Riyadh"], "designation": "Lead"})
+        assert r.status_code == 200 and one()["designation"] == "Lead" and one()["assigned_cities"] == ["Riyadh"]
 
-    def test_existing_users_without_the_fields_keep_working(self):
-        DB.dashboard_users.insert_one({"full_name": "Old", "mobile": "9333333333", "pin": "x", "status": "active", "assigned_cities": ["Ballari"],
+    def test_existing_users_keep_their_cities(self):
+        DB.dashboard_users.insert_one({"full_name": "Old", "mobile": "9333333333", "pin": "x", "status": "active", "assigned_cities": ["Ballari", "Bengaluru"],
                                        "role_id": DB.dashboard_roles.find_one({"role_name": "Super Admin"})["_id"]})
         row = next(x for x in web.get("/admin/auth/users", headers=H("sa")).json() if x["mobile"] == "9333333333")
-        assert row["city"] == "" and row["whatsapp_number"] == ""
+        assert row["assigned_cities"] == ["Ballari", "Bengaluru"] and row["whatsapp_number"] == ""
         r = web.put("/admin/auth/users/" + row["id"], headers=H("sa"), json={"designation": "Lead"})
-        assert r.status_code == 200 and "city" not in one("9333333333")                                   # not written when untouched
-
-    def test_assigned_cities_behaviour_is_unchanged(self):
-        r = create({"assigned_cities": ["Ballari", "Mysuru"], "country": "SA", "city": "Riyadh"})
-        assert r.status_code == 200 and one()["assigned_cities"] == ["Ballari", "Mysuru"]
-        uid = str(one()["_id"])
-        web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"city": "Jeddah"})
-        assert one()["assigned_cities"] == ["Ballari", "Mysuru"]
+        assert r.status_code == 200 and one("9333333333")["assigned_cities"] == ["Ballari", "Bengaluru"]
+        # re-saving the old (non-master) cities, plus nothing new, is accepted
+        r = web.put("/admin/auth/users/" + row["id"], headers=H("sa"), json={"assigned_cities": ["Ballari", "Bengaluru"]})
+        assert r.status_code == 200 and one("9333333333")["assigned_cities"] == ["Ballari", "Bengaluru"]
 
     def test_a_country_restricted_creator_stays_inside_its_country(self):
         mk("saudi", "Local", country="SA", mobile="9000000002")
-        assert create({"city": "Amman"}, "saudi").status_code == 422                       # country forced to SA: a Jordan city is refused
-        assert create({"city": "Riyadh"}, "saudi").status_code == 200 and one()["country"] == "SA"
+        assert create({"assigned_cities": ["Amman"]}, "saudi").status_code == 422                       # country forced to SA: a Jordan city is refused
+        assert create({"assigned_cities": ["Riyadh"]}, "saudi").status_code == 200 and one()["country"] == "SA"
+
+    def test_a_city_restricted_creator_cannot_hand_out_more_than_he_has(self):
+        DB.dashboard_users.update_one({"token": "sa"}, {"$set": {"assigned_cities": ["Riyadh"]}})       # still Super Admin by role (unrestricted)
+        mk("mgr", "Local", mobile="9000000005")
+        DB.dashboard_users.update_one({"token": "mgr"}, {"$set": {"assigned_cities": ["Riyadh"]}})
+        assert create({"assigned_cities": ["Jeddah"]}, "mgr").status_code == 403
+        assert create({"assigned_cities": ["*"]}, "mgr").status_code == 403
+        assert create({"assigned_cities": ["Riyadh"]}, "mgr").status_code == 200 and one()["assigned_cities"] == ["Riyadh"]
+        assert [c["name"] for c in web.get("/admin/auth/cities", headers=H("mgr")).json()] == ["Riyadh"]
 
     def test_changes_are_audited(self):
-        create({"country": "SA", "city": "Riyadh", "whatsapp_number": "0501234567"})
+        create({"country": "SA", "assigned_cities": ["Riyadh"], "whatsapp_number": "0501234567"})
         uid = str(one()["_id"])
-        web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"city": "Jeddah"})
+        web.put("/admin/auth/users/" + uid, headers=H("sa"), json={"assigned_cities": ["Jeddah"]})
         logs = list(DB.activity_logs.find({"module": "User Management"}))
-        assert any((l.get("after_value") or {}).get("city") == "Riyadh" for l in logs)
-        assert any((l.get("before_value") or {}).get("city") == "Riyadh" and (l.get("after_value") or {}).get("city") == "Jeddah" for l in logs)
+        assert any((l.get("after_value") or {}).get("assigned_cities") == ["Riyadh"] for l in logs)
+        assert any((l.get("before_value") or {}).get("assigned_cities") == ["Riyadh"] and (l.get("after_value") or {}).get("assigned_cities") == ["Jeddah"] for l in logs)
 
     def test_permissions_are_unchanged(self):
         mk("viewer", "Viewer", perms={"User Management": {"view": True}}, mobile="9000000004")
-        assert create({"city": ""}, "viewer").status_code == 403
+        assert create({"assigned_cities": []}, "viewer").status_code == 403
 
 
 class TestDashboardPage:
@@ -190,12 +207,14 @@ class TestDashboardPage:
         return open(os.path.join(HERE, "templates", "admin_dashboard.html"), encoding="utf-8").read()
 
     def test_new_fields_and_wiring_exist(self, html):
-        for needle in ('id="rbac_user_city"', 'id="rbac_user_whatsapp"', "rbacLoadCityOptions", "/admin/auth/cities?country=", "whatsapp_number:"):
+        for needle in ('id="rbac_user_city"', 'id="rbac_user_whatsapp"', "rbacLoadCityOptions", "/admin/auth/cities", "whatsapp_number:", "assigned_cities: cities"):
             assert needle in html, needle
 
-    def test_existing_assigned_cities_and_fields_are_kept(self, html):
-        for needle in ('id="rbac_city_checkboxes"', "const RBAC_CITIES", "assigned_cities: cities", 'id="rbac_user_mobile"', 'id="rbac_user_country"'):
+    def test_assigned_cities_field_is_gone_and_other_fields_are_kept(self, html):
+        for needle in ('id="rbac_city_checkboxes"', "const RBAC_CITIES", ".rbac-city-chk:checked", 'city: document.getElementById("rbac_user_city")'):
+            assert needle not in html, needle
+        for needle in ('id="rbac_user_mobile"', 'id="rbac_user_country"', 'id="rbac_user_designation"', 'id="rbac_user_role"', 'id="rbac_user_status"'):
             assert needle in html, needle
 
-    def test_city_is_cleared_when_the_country_changes_and_stale_requests_are_ignored(self, html):
-        assert "onchange=\"rbacLoadCityOptions(this.value, '')\"" in html and "seq !== _rbacCitySeq" in html
+    def test_cities_reload_when_the_country_changes_and_stale_requests_are_ignored(self, html):
+        assert 'onchange="rbacLoadCityOptions(this.value)"' in html and "seq !== _rbacCitySeq" in html

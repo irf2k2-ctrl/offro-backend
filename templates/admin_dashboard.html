@@ -2093,14 +2093,20 @@ function _secUrl(u) {
           </div>
           <div class="col-md-6">
             <label class="form-label-custom">Country</label>
-            <select id="rbac_user_country" class="form-control" onchange="rbacLoadCityOptions(this.value, '')"><option value="">All countries (no country restriction)</option></select>
+            <select id="rbac_user_country" class="form-control" onchange="rbacLoadCityOptions(this.value)"><option value="">All countries (no country restriction)</option></select>
             <small style="color:var(--muted)">A user with a country only sees and manages data of that country, on top of the assigned cities. Leave empty for no country restriction.</small>
             <div id="rbac_user_country_err" style="color:var(--danger);font-size:12px"></div>
           </div>
           <div class="col-md-6">
             <label class="form-label-custom">City</label>
-            <select id="rbac_user_city" class="form-control" disabled><option value="">Select a country first</option></select>
-            <small id="rbac_user_city_hint" style="color:var(--muted)">The city of this user, from the city master of the selected country. Separate from Assigned Cities.</small>
+            <div id="rbac_user_city" class="rbac-ms" style="position:relative">
+              <button type="button" id="rbac_user_city_btn" class="form-control" style="text-align:left;display:flex;justify-content:space-between;align-items:center;background:#fff" onclick="rbacToggleCityPanel()"><span id="rbac_user_city_label" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select cities...</span><i class="fas fa-chevron-down" style="font-size:11px;color:var(--muted)"></i></button>
+              <div id="rbac_user_city_panel" style="display:none;position:absolute;z-index:30;left:0;right:0;top:100%;margin-top:2px;background:#fff;border:1px solid var(--border);border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,.12);padding:8px">
+                <input id="rbac_user_city_search" class="form-control" placeholder="Search cities..." oninput="rbacRenderCityList()" style="margin-bottom:6px">
+                <div id="rbac_user_city_list" style="max-height:220px;overflow:auto"></div>
+              </div>
+            </div>
+            <small id="rbac_user_city_hint" style="color:var(--muted)">Select one or more cities. The user only sees and manages data of these cities. The list shows the cities of the selected country.</small>
             <div id="rbac_user_city_err" style="color:var(--danger);font-size:12px"></div>
           </div>
           <div class="col-md-6">
@@ -2108,11 +2114,6 @@ function _secUrl(u) {
             <input id="rbac_user_whatsapp" class="form-control" placeholder="e.g. +9665XXXXXXXX or the number of the selected country" maxlength="20" inputmode="tel" oninput="this.value=this.value.replace(/[^0-9+ ]/g,'')">
             <small style="color:var(--muted)">Optional. Kept separately from the login mobile number above.</small>
             <div id="rbac_user_whatsapp_err" style="color:var(--danger);font-size:12px"></div>
-          </div>
-          <div class="col-12">
-            <label class="form-label-custom">Assigned Cities</label>
-            <div id="rbac_city_checkboxes" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px"></div>
-            <small style="color:var(--muted)">Select one or more cities. Users will only see data for assigned cities.</small>
           </div>
         </div>
       </div>
@@ -10458,7 +10459,8 @@ const RBAC_MODULES = [
   "WhatsApp Campaigns","Deals","Translations"
 ];
 const RBAC_ACTIONS = ["view","add","edit","delete","approve","export"];
-const RBAC_CITIES = ["Ballari","Bengaluru","Hyderabad","Hubli","Dharwad","Mysuru"];
+let _rbacSelCities = new Set();      // the City multi-select = the user's assigned_cities ("*" = all cities)
+let _rbacCityOpts = [];              // [{name, country}] offered for the selected country
 let rbacLogSkip = 0;
 const rbacLogLimit = 50;
 
@@ -10487,25 +10489,57 @@ async function rbacLoadUsers() {
 }
 
 let _rbacCitySeq = 0;
+function rbacToggleCityPanel(force) {
+  let p = document.getElementById("rbac_user_city_panel");
+  p.style.display = (force === undefined ? p.style.display === "none" : force) ? "block" : "none";
+}
+document.addEventListener("click", function (e) {
+  let box = document.getElementById("rbac_user_city");
+  if (box && !box.contains(e.target)) rbacToggleCityPanel(false);
+});
+function rbacCityLabel() {
+  let n = _rbacSelCities.size, el = document.getElementById("rbac_user_city_label");
+  if (_rbacSelCities.has("*")) el.innerText = "All cities";
+  else if (!n) el.innerText = "Select cities...";
+  else el.innerText = n <= 2 ? Array.from(_rbacSelCities).join(", ") : n + " cities selected";
+}
+function rbacRenderCityList() {
+  // checkbox list of the cities of the selected country (+ already-saved cities that are no longer in the master), filtered by the search box
+  let q = (document.getElementById("rbac_user_city_search").value || "").trim().toLowerCase();
+  let all = _rbacSelCities.has("*");
+  let names = _rbacCityOpts.map(c => c.name);
+  for (let c of _rbacSelCities) if (c !== "*" && !names.includes(c)) names.unshift(c);
+  let html = '<label style="display:flex;align-items:center;gap:6px;padding:4px 6px;font-size:13px;cursor:pointer;background:var(--light);border-radius:6px"><input type="checkbox" class="rbac-city-all" ' + (all ? "checked" : "") + ' onchange="rbacToggleAllCities(this.checked)"> <strong>All Cities</strong></label>';
+  let shown = names.filter(n => !q || n.toLowerCase().includes(q));
+  for (let n of shown) {
+    html += '<label style="display:flex;align-items:center;gap:6px;padding:4px 6px;font-size:13px;cursor:pointer"><input type="checkbox" class="rbac-city-chk" value="' + escHtml(n) + '" ' + (_rbacSelCities.has(n) ? "checked" : "") + (all ? " disabled" : "") + ' onchange="rbacToggleCity(this.value, this.checked)"> ' + escHtml(n) + '</label>';
+  }
+  if (!names.length) html += '<div style="padding:6px;color:var(--muted);font-size:12px">' + (document.getElementById("rbac_user_country").value ? "No cities available for this country" : "No cities available") + '</div>';
+  else if (!shown.length) html += '<div style="padding:6px;color:var(--muted);font-size:12px">No matching city</div>';
+  document.getElementById("rbac_user_city_list").innerHTML = html;
+  rbacCityLabel();
+}
+function rbacToggleCity(name, on) { if (on) _rbacSelCities.add(name); else _rbacSelCities.delete(name); rbacRenderCityList(); }
+function rbacToggleAllCities(on) { _rbacSelCities = on ? new Set(["*"]) : new Set(); rbacRenderCityList(); }
+
 async function rbacLoadCityOptions(iso, selected) {
-  // City dropdown: only the cities of the selected country, from the city master (GET /admin/auth/cities). Re-run on every country change.
-  let sel = document.getElementById("rbac_user_city"), hint = document.getElementById("rbac_user_city_hint");
+  // City multi-select: the cities of the selected country from the city master (GET /admin/auth/cities); with no country, every country's cities.
+  // Re-run on every country change; `selected` (array) = the cities to keep ticked, the others are dropped when they do not belong to the country.
   let seq = ++_rbacCitySeq;
   document.getElementById("rbac_user_city_err").innerText = "";
-  if (!iso) { sel.innerHTML = '<option value="">Select a country first</option>'; sel.disabled = true; return; }
-  sel.disabled = true; sel.innerHTML = '<option value="">Loading cities...</option>';
+  let keep = Array.isArray(selected) ? selected : Array.from(_rbacSelCities);
   let list = [];
   try {
-    let res = await fetch("/admin/auth/cities?country=" + encodeURIComponent(iso), { credentials: "include" });
+    let res = await fetch("/admin/auth/cities" + (iso ? "?country=" + encodeURIComponent(iso) : ""), { credentials: "include" });
     list = res.ok ? await res.json() : [];
   } catch (e) { console.error("rbac cities", e); }
   if (seq !== _rbacCitySeq) return;                         // a newer country choice replaced this request
+  _rbacCityOpts = list;
   let names = list.map(c => c.name);
-  if (selected && !names.includes(selected)) names.unshift(selected);   // keep a saved city that is no longer an active master city
-  if (!names.length) { sel.innerHTML = '<option value="">No cities available for this country</option>'; sel.disabled = true; return; }
-  sel.innerHTML = '<option value="">Select city...</option>' + names.map(n => '<option value="' + escHtml(n) + '">' + escHtml(n) + '</option>').join("");
-  sel.value = selected || "";
-  sel.disabled = false;
+  let initial = Array.isArray(selected) && selected.__initial;     // editing: show the saved cities even if no longer in the master
+  _rbacSelCities = new Set(keep.filter(c => c === "*" || names.includes(c) || initial));
+  document.getElementById("rbac_user_city_search").value = "";
+  rbacRenderCityList();
 }
 
 async function rbacShowUserModal(userId) {
@@ -10537,14 +10571,8 @@ async function rbacShowUserModal(userId) {
   } catch (e) { console.error("rbac countries", e); }
   document.getElementById("rbac_user_country_err").innerText = "";
 
-  // Render city checkboxes
-  let cityHtml = "";
-  for (let c of RBAC_CITIES) {
-    cityHtml += '<label style="display:flex;align-items:center;gap:4px;padding:6px 12px;border:1px solid var(--border);border-radius:8px;cursor:pointer;font-size:13px"><input type="checkbox" value="' + escHtml(c) + '" class="rbac-city-chk"> ' + escHtml(c) + '</label>';
-  }
-  cityHtml += '<label style="display:flex;align-items:center;gap:4px;padding:6px 12px;border:1px solid var(--accent);border-radius:8px;cursor:pointer;font-size:13px;background:var(--light)"><input type="checkbox" value="*" class="rbac-city-chk" onchange="document.querySelectorAll(\'.rbac-city-chk\').forEach(c=>{if(c.value!==\'*\')c.disabled=this.checked})"> All Cities (Super Admin)</label>';
-  document.getElementById("rbac_city_checkboxes").innerHTML = cityHtml;
-
+  _rbacSelCities = new Set(); _rbacCityOpts = [];
+  rbacToggleCityPanel(false);
   if (userId) {
     // Load existing user data
     let users = await (await fetch("/admin/auth/users", { credentials: "include" })).json();
@@ -10558,11 +10586,8 @@ async function rbacShowUserModal(userId) {
       document.getElementById("rbac_user_status").value = u.status || "active";
       document.getElementById("rbac_user_country").value = u.country || "";
       document.getElementById("rbac_user_whatsapp").value = u.whatsapp_number || "";
-      await rbacLoadCityOptions(u.country || "", u.city || "");
-      for (let c of (u.assigned_cities || [])) {
-        let chk = document.querySelector('.rbac-city-chk[value="' + c + '"]');
-        if (chk) chk.checked = true;
-      }
+      let saved = (u.assigned_cities || []).slice(); saved.__initial = true;
+      await rbacLoadCityOptions(u.country || "", saved);
     }
   } else {
     document.getElementById("rbac_user_name").value = "";
@@ -10572,7 +10597,7 @@ async function rbacShowUserModal(userId) {
     document.getElementById("rbac_user_status").value = "active";
     document.getElementById("rbac_user_country").value = "";
     document.getElementById("rbac_user_whatsapp").value = "";
-    await rbacLoadCityOptions("", "");
+    await rbacLoadCityOptions("", []);
   }
   document.getElementById("rbac_user_whatsapp_err").innerText = "";
 
@@ -10587,7 +10612,7 @@ async function rbacSaveUser() {
   let email = document.getElementById("rbac_user_email").value.trim();
   let roleId = document.getElementById("rbac_user_role").value;
   let status = document.getElementById("rbac_user_status").value;
-  let cities = Array.from(document.querySelectorAll(".rbac-city-chk:checked")).map(c => c.value);
+  let cities = Array.from(_rbacSelCities);
 
   // PIN handling: required for new users, optional change for existing
   let pin = userId
@@ -10602,7 +10627,7 @@ async function rbacSaveUser() {
 
   let country = document.getElementById("rbac_user_country").value;
   let body = { full_name: name, mobile, designation, email: email || null, role_id: roleId, status, assigned_cities: cities, country: country,
-               city: document.getElementById("rbac_user_city").value, whatsapp_number: document.getElementById("rbac_user_whatsapp").value.trim() };
+               whatsapp_number: document.getElementById("rbac_user_whatsapp").value.trim() };
   if (pin) body.pin = pin;  // only sent if non-empty
 
   try {

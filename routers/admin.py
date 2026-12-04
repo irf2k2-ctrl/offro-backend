@@ -232,12 +232,7 @@ def _check_perm(a, module, action):
 
 def _city_filter(a):
     """Return a MongoDB query fragment restricting data to the admin's assigned cities."""
-    cities = a.get("assigned_cities", [])
-    if a.get("role_name") == "Super Admin" or "*" in cities:
-        return {}
-    if not cities:
-        return {"city": "____IMPOSSIBLE_CITY_NONE____"}
-    return {"city": {"$in": cities}}
+    return _dc.city_query(a)
 
 def _scope(a, id_fields=("merchant_id",), phone_fields=()):
     """Data scope of the current dashboard user: the existing city scope (unchanged) AND, for a country-restricted user, the
@@ -264,17 +259,17 @@ _REVIEW_REF = {   # review kind -> (reference collection, review field holding i
 
 
 def _ids_in_country(a, kind):
-    """str ids of the stores / products / influencers of the admin's country (None = unrestricted)."""
-    if not _dc.scope(a):
+    """str ids of the stores / products / influencers inside the admin's country AND assigned cities (None = unrestricted)."""
+    if not _dc.restricted(a):
         return None
     coll, _f, idf, phf = _REVIEW_REF[kind]
-    return {str(d["_id"]) for d in db[coll].find(_country_only(a, idf, phf), {"_id": 1})}
+    return {str(d["_id"]) for d in db[coll].find(_scope(a, idf, phf), {"_id": 1})}
 
 
 def _guard_review(a, coll_name, review_id, kind):
-    """Country guard for a review id endpoint. Called BEFORE the endpoint's own try/except so the 404 is not rewritten.
+    """Country + city guard for a review id endpoint. Called BEFORE the endpoint's own try/except so the 404 is not rewritten.
     A review that does not exist falls through to the endpoint's own 'not found' answer."""
-    if not _dc.scope(a):
+    if not _dc.restricted(a):
         return
     try:
         rv = db[coll_name].find_one({"_id": ObjectId(review_id)})
@@ -289,6 +284,7 @@ def _guard_review(a, coll_name, review_id, kind):
     except Exception:
         ref = None
     _dc.require_record(a, ref, idf, phf)
+    _dc.require_city(a, ref)
 
 
 def _scan_counts(accts) -> dict:
@@ -312,18 +308,39 @@ def _int0(v) -> int:
 
 
 def _guard_account(a, acct):
-    """404 when a country-restricted user asks for an account of another country (or one whose country cannot be told)."""
+    """404 when a country-restricted user asks for an account of another country (or one whose country cannot be told), or a city-
+    restricted user for an account outside their assigned cities."""
     _dc.require_account(a, acct)
+    _dc.require_city(a, acct)
+
+
+def _slider_city_ok(a, d) -> bool:
+    """City rule for a promo slider. A slider with a city (the mirror of an approved merchant banner) follows that city; a merchant's slider
+    whose city cannot be told follows its source banner and is otherwise hidden; a global OffrO slider has NO city and stays as it was."""
+    if _dc.city_scope(a) is None:
+        return True
+    if d.get("city"):
+        return _dc.city_allows(a, d)
+    if d.get("source_banner_id") or d.get("merchant_id") or d.get("merchant_phone"):
+        src = None
+        try:
+            if d.get("source_banner_id"):
+                src = db.merchant_banners.find_one({"_id": ObjectId(str(d["source_banner_id"]))})
+        except Exception:
+            src = None
+        return _dc.city_allows(a, src)
+    return True
 
 
 def _guard_banner(a, bid):
-    """Country guard for the merchant-banner id endpoints (no-op for unrestricted users)."""
-    if not _dc.scope(a):
+    """Country + city guard for the merchant-banner id endpoints (no-op for unrestricted users)."""
+    if not _dc.restricted(a):
         return
     try:
         b = db.merchant_banners.find_one({"_id": ObjectId(bid)})
     except Exception:
         b = None
+    sl = None
     if b is None:                                   # promo_sliders mirror of an approved banner: follow its source banner
         try:
             sl = db.promo_sliders.find_one({"_id": ObjectId(bid)})
@@ -333,11 +350,20 @@ def _guard_banner(a, bid):
                     b = db.merchant_banners.find_one({"_id": ObjectId(str(sl["source_banner_id"]))}) or sl
         except Exception:
             b = None
-    _dc.require_record(a, b, ("merchant_id",), ("merchant_phone",))
+    if b is None:
+        raise HTTPException(404, "Not found")
+    if _dc.scope(a):
+        _dc.require_record(a, b, ("merchant_id",), ("merchant_phone",))
+    if sl is not None:
+        if not _slider_city_ok(a, sl):
+            raise HTTPException(404, "Not found")
+    else:
+        _dc.require_city(a, b)
 
 
 def _guard_store(a, store):
     _dc.require_record(a, store, ("merchant_id",), ("merchant_phone", "phone"))
+    _dc.require_city(a, store)
 
 
 def _safe_date(v, field):
@@ -720,6 +746,9 @@ def list_merchants(a=Depends(get_current_admin)):
     _iso = _dc.scope(a)
     if _iso:
         _q = {"$and": [_q, _dc.account_query(_iso)]}
+    _cf = _city_filter(a)                          # assigned cities (the same filter as the Accounts list)
+    if _cf:
+        _q = {"$and": [_q, _cf]}
     return [{"_id": str(m["_id"]), "name": m.get("name"), "phone": m.get("phone"),
              "city": m.get("city"), "area": m.get("area"), "status": m.get("status", "active"),
              "country_iso": _iso_of(m),
@@ -730,17 +759,19 @@ def list_merchants(a=Depends(get_current_admin)):
 def update_merchant(id: str, data: dict, a=Depends(get_current_admin)):
     _check_perm(a, "Merchants", "edit")
     upd = {f: data[f] for f in ["name","phone","city","area"] if data.get(f) is not None}
-    if _dc.scope(a):
+    if _dc.restricted(a):
         try:
             _guard_account(a, db.accounts.find_one({"_id": ObjectId(id)}))
         except HTTPException:
             raise
         except Exception:
             raise HTTPException(404, "Not found")
-        if "phone" in upd:                      # a phone change could move the account to another country
+        if "phone" in upd and _dc.scope(a):     # a phone change could move the account to another country
             _new = _countries_mod.account_country({"phone": upd["phone"]})
             if not _new or _new["iso"] != _dc.scope(a):
                 raise HTTPException(403, "That phone number belongs to a country outside your access")
+        if "city" in upd and not _dc.city_value_allowed(a, upd["city"]):     # nor may it be moved out of the user's assigned cities
+            raise HTTPException(403, "You can only use your assigned cities")
     if upd:
         db.accounts.update_one({"_id": ObjectId(id)}, {"$set": upd})
         db.merchants.update_one({"_id": ObjectId(id)}, {"$set": upd})  # sync
@@ -760,7 +791,7 @@ def toggle_merchant(id: str, a=Depends(get_current_admin)):
 @router.delete("/merchants/{id}")
 def delete_merchant(id: str, a=Depends(get_current_admin)):
     _check_perm(a, "Merchants", "delete")
-    if _dc.scope(a):
+    if _dc.restricted(a):
         try:
             _guard_account(a, db.accounts.find_one({"_id": ObjectId(id)}))
         except HTTPException:
@@ -1012,6 +1043,8 @@ def accounts_debug(a=Depends(get_current_admin)):
     try:
         _iso = _dc.scope(a)
         _q = _dc.account_query(_iso) if _iso else {}
+        if _city_filter(a):                      # assigned cities, like the Accounts list
+            _q = {"$and": [_q, _city_filter(a)]} if _q else _city_filter(a)
         count = db.accounts.count_documents(_q)
         sample = None
         err = None
@@ -1229,7 +1262,7 @@ def toggle_account_status(account_id: str, data: dict, a=Depends(get_current_adm
     """Toggle account status in unified accounts collection."""
     from bson import ObjectId
     new_status = data.get("status", "active")
-    if _dc.scope(a):
+    if _dc.restricted(a):
         try:
             _acct = db.accounts.find_one({"_id": ObjectId(account_id)})
         except Exception:
@@ -1724,6 +1757,8 @@ def create_store(data: dict, a=Depends(get_current_admin)):
     if _explicit and _owner and _owner != _iso:
         raise HTTPException(400, "The store's country must match its merchant's country (%s)." % _countries_mod.country_info(_owner)["name"])
     _city_in = data.get("city") or merchant.get("city", "")
+    if not _dc.city_value_allowed(a, _city_in):               # a city-restricted user only creates stores in the assigned cities
+        raise HTTPException(403, "You can only add stores in your assigned cities")
     if _iso and _city_in:
         _check_city_country(_city_in, _iso, strict=bool(_explicit))
 
@@ -1854,6 +1889,8 @@ def update_store(id: str, data: dict, a=Depends(get_current_admin)):
     _iso = _country_input(a, _explicit) if _explicit else (str(store.get("country") or "").upper() or _owner)
     _city_changed = data.get("city") is not None and str(data["city"]).strip() != str(store.get("city") or "").strip()
     _country_changed = bool(_explicit) and _iso != _cur
+    if _city_changed and not _dc.city_value_allowed(a, data["city"]):      # nor may it be moved out of the assigned cities
+        raise HTTPException(403, "You can only use your assigned cities")
     if _explicit and _owner and _owner != _iso:
         raise HTTPException(400, "The store's country must match its merchant's country (%s). Choose a merchant of %s to move it." % (
             _countries_mod.country_info(_owner)["name"], _countries_mod.country_info(_iso)["name"]))
@@ -2201,7 +2238,7 @@ def set_store_rating(id: str, data: dict, a=Depends(get_current_admin)):
     rating = float(data.get("admin_rating", 0))
     if not (0 <= rating <= 5):
         raise HTTPException(400, "Rating must be between 0 and 5")
-    if _dc.scope(a):
+    if _dc.restricted(a):
         try:
             _guard_store(a, db.stores.find_one({"_id": ObjectId(id)}))
         except HTTPException:
@@ -2297,7 +2334,7 @@ def delete_review(review_id: str, a=Depends(get_current_admin)):
 def approve_store(id: str, a=Depends(get_current_admin)):
     _check_perm(a, "Stores", "approve")
     global _store_cache; _store_cache["data"] = None
-    if _dc.scope(a):
+    if _dc.restricted(a):
         try:
             _guard_store(a, db.stores.find_one({"_id": ObjectId(id)}))
         except HTTPException:
@@ -2325,7 +2362,7 @@ def delete_store(id: str, a=Depends(get_current_admin)):
     # Soft delete: marks store instead of hard-removing.
     # Prevents phantom duplicates (waiting_approval siblings) re-appearing after delete.
     ts = datetime.utcnow().isoformat()
-    if _dc.scope(a):
+    if _dc.restricted(a):
         try:
             _guard_store(a, db.stores.find_one({"_id": ObjectId(id)}))
         except HTTPException:
@@ -2900,6 +2937,8 @@ def create_influencer(body: dict, a=Depends(get_current_admin)):
     city = (body.get("city", "") or "").strip()
     if not city:
         raise HTTPException(400, "City is required")
+    if not _dc.city_value_allowed(a, city):                    # a city-restricted user only adds influencers in the assigned cities
+        raise HTTPException(403, "Not permitted to add influencers outside your assigned cities")
     # Country: chosen in the form -> the city must belong to it (City Master) and the phone, when it carries a calling code, must be
     # of that country. Not sent (older clients) = unchanged behaviour, except a city that clearly belongs to another country.
     _explicit = str(body.get("country") or "").strip()
@@ -2975,11 +3014,8 @@ def update_influencer(influencer_id: str, body: dict, a=Depends(get_current_admi
     if not existing:
         raise HTTPException(404, "Influencer not found")
     _dc.require_record(a, existing, ("account_id",), ("phone",))
-    is_super_admin = a.get("role_name") == "Super Admin"
-    assigned = a.get("assigned_cities", [])
-    if not is_super_admin:
-        if "*" not in assigned and existing.get("city") not in assigned:
-            raise HTTPException(403, "Not permitted to edit influencers outside your assigned cities")
+    if not _dc.city_allows(a, existing):
+        raise HTTPException(403, "Not permitted to edit influencers outside your assigned cities")
 
     update = {}
     if "name" in body:
@@ -3003,7 +3039,7 @@ def update_influencer(influencer_id: str, body: dict, a=Depends(get_current_admi
         # influencer (per the check above) could move it to any other real
         # city, escaping their assigned_cities scope. Super Admin is
         # unaffected, matching the existing check above exactly.
-        if not is_super_admin and "*" not in assigned and new_city not in assigned:
+        if not _dc.city_value_allowed(a, new_city):
             raise HTTPException(403, "Not permitted to move an influencer to a city outside your assigned cities")
         update["city"] = new_city
     if "category" in body or "categories" in body:
@@ -3058,10 +3094,8 @@ def delete_influencer(influencer_id: str, a=Depends(get_current_admin)):
     if not existing:
         raise HTTPException(404, "Influencer not found")
     _dc.require_record(a, existing, ("account_id",), ("phone",))
-    if a.get("role_name") != "Super Admin":
-        assigned = a.get("assigned_cities", [])
-        if "*" not in assigned and existing.get("city") not in assigned:
-            raise HTTPException(403, "Not permitted to delete influencers outside your assigned cities")
+    if not _dc.city_allows(a, existing):
+        raise HTTPException(403, "Not permitted to delete influencers outside your assigned cities")
     db.influencers.delete_one({"_id": oid})
     # Keep accounts.influencer_id from ever pointing at a now-deleted
     # document — same "delete permanently ends the profile/payment
@@ -3285,15 +3319,19 @@ def fulfill_withdraw_request(request_id: str, body: dict, a=Depends(get_current_
 
 def _slider_visible(a, d) -> bool:
     """A country-restricted user sees a promo slider only when it is theirs: targeted to ONLY their country (`countries`), else - for a
-    merchant-attributed slider with no targeting - when its merchant is in their country. Global / legacy sliders stay with unrestricted users."""
+    merchant-attributed slider with no targeting - when its merchant is in their country. Global / legacy sliders stay with unrestricted users.
+    On top of that a city-restricted user sees a merchant's slider only when its city is one of their assigned cities."""
     from services import banner_countries as _bc
-    if not _dc.scope(a):
-        return True
-    if _bc.of(d):
-        return _bc.visible_to_admin(a, d)
-    if d.get("merchant_id") or d.get("merchant_phone"):
-        return _dc.record_in_scope(a, d, ("merchant_id",), ("merchant_phone",))
-    return False
+    if _dc.scope(a):
+        if _bc.of(d):
+            ok = _bc.visible_to_admin(a, d)
+        elif d.get("merchant_id") or d.get("merchant_phone"):
+            ok = _dc.record_in_scope(a, d, ("merchant_id",), ("merchant_phone",))
+        else:
+            ok = False
+        if not ok:
+            return False
+    return _slider_city_ok(a, d)
 
 
 @router.get("/promo-sliders")
@@ -3385,13 +3423,13 @@ def update_promo_slider(sid: str, data: dict, a=Depends(get_current_admin)):
     upd = {}
     import re as _re
     from services import banner_countries as _bc
-    if _dc.scope(a) or "countries" in data:
+    if _dc.restricted(a) or "countries" in data:
         try:
             _cur = db.promo_sliders.find_one({"_id": ObjectId(sid)})
         except Exception:
             raise HTTPException(400, "Invalid slider ID")
         if _cur is None:
-            if _dc.scope(a):
+            if _dc.restricted(a):
                 raise HTTPException(404, "Not found")
         elif not _slider_visible(a, _cur):
             raise HTTPException(404, "Not found")
@@ -3426,7 +3464,7 @@ def update_promo_slider(sid: str, data: dict, a=Depends(get_current_admin)):
 @router.delete("/promo-sliders/{sid}")
 def delete_promo_slider(sid: str, a=Depends(get_current_admin)):
     _check_perm(a, "Banners", "delete")
-    if _dc.scope(a):
+    if _dc.restricted(a):
         try:
             _cur = db.promo_sliders.find_one({"_id": ObjectId(sid)})
         except Exception:
@@ -4262,7 +4300,7 @@ def list_merchant_banners(a=Depends(get_current_admin)):
 
     # signature -> list of approved created_at datetimes sharing that signature
     _approved_signatures = {}
-    for s in db.promo_sliders.find({"$and": [{"source_banner_id": {"$exists": True, "$ne": ""}}, _scope(a, ("merchant_id",), ("merchant_phone",))]} if _dc.scope(a) else {"source_banner_id": {"$exists": True, "$ne": ""}}).sort("created_at", -1):
+    for s in db.promo_sliders.find({"$and": [{"source_banner_id": {"$exists": True, "$ne": ""}}, _scope(a, ("merchant_id",), ("merchant_phone",))]} if _dc.restricted(a) else {"source_banner_id": {"$exists": True, "$ne": ""}}).sort("created_at", -1):
         row = _enrich_and_build(s, "promo_sliders", override_status="approved")
         if row:
             result.append(row)
@@ -4278,7 +4316,7 @@ def list_merchant_banners(a=Depends(get_current_admin)):
     # Skip approved ones here, AND skip stray pending duplicates that share the
     # same merchant/title/store AND were created within the dedup window of an
     # already-approved banner ("duplicate" bug) — see _DEDUP_WINDOW note above.
-    for b in db.merchant_banners.find(_scope(a, ("merchant_id",), ("merchant_phone",)) if _dc.scope(a) else {}).sort("created_at", -1):
+    for b in db.merchant_banners.find(_scope(a, ("merchant_id",), ("merchant_phone",)) if _dc.restricted(a) else {}).sort("created_at", -1):
         _st = b.get("approval_status", b.get("status", "pending_approval"))
         if _st == "approved" and not b.get("deleted_by_admin"):
             continue

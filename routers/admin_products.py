@@ -154,6 +154,8 @@ def create_product(data: dict, a=Depends(get_current_admin)):
     merchant, store = _resolve_merchant(data)
     if _dc.scope(a):                                    # the owner decides the country; an OffrO-owned product has none -> refused
         _dc.require_account(a, _dc._account_by_key((merchant or {}).get("_id")))
+    if not _dc.city_value_allowed(a, data.get("city") or (store or {}).get("city", "")):     # only in the assigned cities
+        raise HTTPException(403, "You can only add products in your assigned cities")
     fields = _admin_fields(data, store)
     payment = None
     if data.get("pay_mode") or data.get("pay_amount"):
@@ -179,8 +181,9 @@ def _get(vid, allow_deleted=False, a=None):
     doc = db[PRODUCTS].find_one({"_id": _oid(vid)})
     if not doc:
         raise HTTPException(404, "Product not found")
-    if a is not None:                                   # a country-restricted user only reaches products of its own country
+    if a is not None:                                   # a country / city restricted user only reaches products of its own country and cities
         _dc.require_record(a, doc, ("merchant_id",), ("merchant_phone",))
+        _dc.require_city(a, doc)
     if doc.get("status") == "deleted" and not allow_deleted:
         raise HTTPException(410, "This product was deleted")
     return doc
@@ -196,6 +199,8 @@ def update_product(vid: str, data: dict, a=Depends(get_current_admin)):
                      ("store_name", "store_name"), ("city", "city")):
         if src in data:
             upd[dst] = data[src]
+    if "city" in upd and not _dc.city_value_allowed(a, upd["city"]):      # nor may it be moved out of the assigned cities
+        raise HTTPException(403, "You can only use your assigned cities")
     if data.get("logo") or data.get("logo_url"):
         img = _cloudinary_upload(data.get("logo") or data.get("logo_url"), folder="offro/products")
         upd["image_url"], upd["image_thumb"] = img, _make_thumb_url(img)
@@ -342,7 +347,7 @@ def extend_product(vid: str, data: dict, a=Depends(get_current_admin)):
 def summary(a=Depends(get_current_admin)):
     today = P.ist_today()
     base = {"status": {"$ne": "deleted"}}
-    _ctry = _country_only(a)
+    _ctry = _scope(a)
     c = lambda q: db[PRODUCTS].count_documents({"$and": [{**base, **q}, _ctry]} if _ctry else {**base, **q})
     return {
         "total": c({}),
@@ -374,7 +379,7 @@ def revenue(a=Depends(get_current_admin)):
 def expiring(days: int = 7, a=Depends(get_current_admin)):
     today = P.ist_today()
     _q = {"status": "approved", "end_date": {"$gte": today, "$lte": today + timedelta(days=days)}}
-    docs = db[PRODUCTS].find({"$and": [_q, _country_only(a)]} if _dc.scope(a) else _q
+    docs = db[PRODUCTS].find({"$and": [_q, _scope(a)]} if _dc.restricted(a) else _q
                              ).sort("end_date", 1).limit(100)
     return [{"id": str(d["_id"]), "title": d.get("title", ""), "merchant_name": d.get("merchant_name", ""),
              "merchant_phone": d.get("merchant_phone", ""), "store_name": d.get("store_name", ""),
@@ -384,8 +389,8 @@ def expiring(days: int = 7, a=Depends(get_current_admin)):
 @router.get("/products/top-merchants")
 def top_merchants(limit: int = 10, a=Depends(get_current_admin)):
     rows = db[PRODUCTS].aggregate([
-        {"$match": {"$and": [{"status": "approved", "merchant_id": {"$nin": ["", None]}}, _country_only(a)]}
-         if _dc.scope(a) else {"status": "approved", "merchant_id": {"$nin": ["", None]}}},
+        {"$match": {"$and": [{"status": "approved", "merchant_id": {"$nin": ["", None]}}, _scope(a)]}
+         if _dc.restricted(a) else {"status": "approved", "merchant_id": {"$nin": ["", None]}}},
         {"$group": {"_id": "$merchant_id", "merchant_name": {"$first": "$merchant_name"},
                     "merchant_phone": {"$first": "$merchant_phone"}, "count": {"$sum": 1}}},
         {"$sort": {"count": -1}}, {"$limit": limit}])
@@ -397,8 +402,8 @@ def top_merchants(limit: int = 10, a=Depends(get_current_admin)):
 @router.get("/product-reviews")
 def list_reviews(a=Depends(get_current_admin)):
     reviews = list(db.product_reviews.find().sort("created_at", -1))
-    if _dc.scope(a):                                    # keep only reviews of products of the user's country
-        _ok = {str(p["_id"]) for p in db[PRODUCTS].find(_country_only(a), {"_id": 1})}
+    if _dc.restricted(a):                               # keep only reviews of products of the user's country and assigned cities
+        _ok = {str(p["_id"]) for p in db[PRODUCTS].find(_scope(a), {"_id": 1})}
         reviews = [r for r in reviews if str(r.get("product_id") or "") in _ok]
     oids = []
     for pid in {r.get("product_id") for r in reviews if r.get("product_id")}:

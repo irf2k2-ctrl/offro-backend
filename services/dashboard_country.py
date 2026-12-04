@@ -195,3 +195,57 @@ def mask_phone(value) -> str:
     if len(s) <= 6:
         return "•" * len(s)
     return s[:3] + "•" * (len(s) - 5) + s[-2:]
+
+
+# ── city access: the user's assigned cities (ONE source: dashboard_users.assigned_cities) ──────────────────────────────────
+# The City field of the dashboard-user form is a multi-select that saves into `assigned_cities`, the field the whole dashboard has
+# always filtered by (no new field, no migration). Rules, unchanged:
+#   * Super Admin, or "*" among the assigned cities  -> no city restriction.
+#   * otherwise only records whose `city` is EXACTLY one of the assigned cities are visible / changeable;
+#   * NO assigned cities (and no "*") -> nothing is visible (never silently unrestricted).
+# Every list filter and every id endpoint goes through these helpers, so a list and a direct request always agree.
+IMPOSSIBLE_CITY = "____IMPOSSIBLE_CITY_NONE____"
+
+
+def city_scope(admin: dict) -> Optional[list]:
+    """None = no city restriction; otherwise the list of assigned city names ([] = no city at all -> sees nothing)."""
+    admin = admin or {}
+    if admin.get("role_name") == SUPER_ADMIN:
+        return None
+    raw = admin.get("assigned_cities")
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    cities = [c.strip() for c in raw if isinstance(c, str) and c.strip()]
+    return None if "*" in cities else cities
+
+
+def city_query(admin: dict, field: str = "city") -> dict:
+    """Mongo fragment restricting `field` to the assigned cities ({} = unrestricted)."""
+    cities = city_scope(admin)
+    if cities is None:
+        return {}
+    return {field: {"$in": cities}} if cities else {field: IMPOSSIBLE_CITY}
+
+
+def city_allows(admin: dict, rec: Optional[dict], field: str = "city") -> bool:
+    cities = city_scope(admin)
+    if cities is None:
+        return True
+    return bool(rec) and rec.get(field) in cities
+
+
+def require_city(admin: dict, rec: Optional[dict], field: str = "city") -> None:
+    """404 (never 403: do not reveal the record exists) when the record is outside the user's assigned cities."""
+    if not city_allows(admin, rec, field):
+        raise HTTPException(404, "Not found")
+
+
+def city_value_allowed(admin: dict, city) -> bool:
+    """May this user put a record into `city` (create / move)? Unrestricted users: any city."""
+    cities = city_scope(admin)
+    return cities is None or str(city or "").strip() in cities
+
+
+def restricted(admin: dict) -> bool:
+    """True when ANY restriction (country or city) applies to this user."""
+    return bool(scope(admin)) or city_scope(admin) is not None

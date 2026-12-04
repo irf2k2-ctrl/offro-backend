@@ -788,22 +788,70 @@ def _clean_whatsapp(value, country: str) -> str:
     return r.e164
 
 
-def _clean_staff_city(value, country: str) -> str:
-    """'' (none) or the City Master name of ONE city of `country`. A city needs a country; the check is the city master's own rule."""
-    nm = " ".join(str(value or "").split())
-    if not nm:
-        return ""
-    if len(nm) > 80:
-        raise HTTPException(422, {"code": "invalid_city", "message": "City name is too long."})
-    if not country:
-        raise HTTPException(422, {"code": "city_requires_country", "message": "Select a country before choosing a city."})
-    err = _cities.check_city_in_country(nm, country, strict=True)
-    if err is not None:
-        raise HTTPException(422, {"code": getattr(err, "code", "invalid_city"), "message": str(getattr(err, "message", err))})
-    for d in _cities._same_name_docs(nm):                       # store the master's spelling of the name
-        if str(d.get("country") or "").upper() == country and d.get("name"):
+MAX_ASSIGNED_CITIES = 300
+
+
+def _master_city_name(nm: str, country: str) -> str:
+    """The City Master's own spelling of `nm` (for `country` when given), else `nm`."""
+    docs = _cities._same_name_docs(nm)
+    for d in docs:
+        if (not country or str(d.get("country") or "").upper() == country) and d.get("name"):
             return str(d["name"])
     return nm
+
+
+def _check_assigned_city(nm: str, country: str) -> None:
+    """422 unless `nm` may be assigned: a City Master city of `country` (the master's own rule); with no country, any City Master city."""
+    if country:
+        err = _cities.check_city_in_country(nm, country, strict=True)
+        if err is not None:
+            raise HTTPException(422, {"code": getattr(err, "code", "invalid_city"), "message": str(getattr(err, "message", err))})
+    elif not _cities._same_name_docs(nm):
+        raise HTTPException(422, {"code": "invalid_city", "message": "%s is not a city in the City Master." % nm[:80]})
+
+
+def _clean_assigned_cities(value, country: str, existing, actor: dict, country_changed: bool = False) -> list:
+    """The City multi-select of the dashboard-user form, i.e. the user's `assigned_cities` (the one field every city filter reads).
+
+      * a list of city names; '*' (alone) = all cities and may only be given by a user who is not city-restricted himself;
+      * names are trimmed / de-duplicated; a city that is ALREADY assigned is kept as it is (old values never block a save), a NEWLY
+        added city must be a City Master city of the user's country (any master city when the user has no country) and is stored with the
+        master's spelling; when the country changes, every city must belong to the new country;
+      * a city-restricted actor can only hand out cities he has himself (no privilege escalation)."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise HTTPException(422, {"code": "invalid_cities", "message": "Cities must be a list."})
+    old = [str(c) for c in (existing or []) if isinstance(c, str)]
+    out, seen = [], set()
+    for raw in value:
+        if not isinstance(raw, str):
+            raise HTTPException(422, {"code": "invalid_cities", "message": "Each city must be a name."})
+        nm = " ".join(raw.split())
+        if not nm or nm.lower() in seen:
+            continue
+        seen.add(nm.lower())
+        if len(nm) > 80:
+            raise HTTPException(422, {"code": "invalid_city", "message": "City name is too long."})
+        out.append(nm)
+    if len(out) > MAX_ASSIGNED_CITIES:
+        raise HTTPException(422, {"code": "invalid_cities", "message": "Too many cities selected."})
+    actor_cities = _dc.city_scope(actor)                   # None = the actor has no city restriction
+    if "*" in out:
+        if actor_cities is not None:
+            raise HTTPException(403, "Only a user without a city restriction can give access to all cities")
+        return ["*"]
+    result = []
+    for nm in out:
+        was = next((o for o in old if o.lower() == nm.lower()), None)
+        if was is not None and not (country_changed and country):     # already assigned and the country did not move: keep exactly as stored
+            result.append(was)
+            continue
+        if actor_cities is not None and was is None and nm not in actor_cities:
+            raise HTTPException(403, "You can only assign cities that you have yourself")
+        _check_assigned_city(nm, country)
+        result.append(_master_city_name(nm, country))
+    return result
 
 
 def _serialize_user(u: dict) -> dict:
@@ -820,7 +868,6 @@ def _serialize_user(u: dict) -> dict:
         "assigned_cities": u.get("assigned_cities", []),
         "country": str(u.get("country") or "").strip().upper(),
         "country_name": (_countries.country_info(str(u.get("country") or "")) or {}).get("name", ""),
-        "city": u.get("city", "") or "",
         "whatsapp_number": u.get("whatsapp_number", "") or "",
         "last_login_at": u.get("last_login_at").isoformat() if u.get("last_login_at") else None,
         "created_at": u.get("created_at").isoformat() if u.get("created_at") else None,
@@ -835,13 +882,21 @@ async def list_countries(user: dict = Depends(get_current_dashboard_user)):
 
 @router.get("/cities")
 async def list_cities_of_country(country: str = "", user: dict = Depends(get_current_dashboard_user)):
-    """Active cities of ONE country from the city master, for the City selector of the dashboard-user form (read-only, same data as
-    Admin > Cities). Needs no Cities permission: the form only offers the choice. A country-restricted user sees only its own country."""
+    """Active cities for the City multi-select of the dashboard-user form (read-only, same City Master as Admin > Cities). With a country:
+    that country's cities; without one: the cities of every country (each row carries its country). Needs no Cities permission: the form
+    only offers the choice. A country-restricted user sees only its own country; a city-restricted user only the cities he has himself."""
     iso = _dc.clean_country(country)
     scope = _dc.scope(user)
-    if not iso or scope == _dc.INVALID_SCOPE or (scope and scope != iso):
+    if scope == _dc.INVALID_SCOPE or (iso and scope and scope != iso):
         return []
-    return _cities.country_cities(iso)
+    isos = [iso] if iso else ([scope] if scope else sorted(_countries.supported_iso_codes()))
+    mine = _dc.city_scope(user)
+    rows = []
+    for code in isos:
+        for r in _cities.country_cities(code):
+            if mine is None or r["name"] in mine:
+                rows.append({**r, "country": code})
+    return rows
 
 
 @router.get("/users")
@@ -871,7 +926,6 @@ async def create_user(
     pin = str(data.get("pin", "")).strip()
     designation = str(data.get("designation", "")).strip()
     role_id = str(data.get("role_id", "")).strip()
-    assigned_cities = data.get("assigned_cities", [])
     email = data.get("email") or None
     profile_photo_url = data.get("profile_photo_url") or None
     country = _dc.clean_country(data.get("country"))          # '' = no country restriction (as every existing user)
@@ -887,7 +941,7 @@ async def create_user(
             raise HTTPException(status_code=403, detail="You can only assign your own country")
         country = _actor_iso
 
-    city = _clean_staff_city(data.get("city"), country)
+    assigned_cities = _clean_assigned_cities(data.get("assigned_cities"), country, [], user)
     whatsapp_number = _clean_whatsapp(data.get("whatsapp_number"), country)
 
     if not (pin.isdigit() and len(pin) in (4, 6)):
@@ -910,9 +964,8 @@ async def create_user(
         "designation": designation,
         "profile_photo_url": profile_photo_url,
         "role_id": ObjectId(role_id),
-        "assigned_cities": assigned_cities if assigned_cities else [],
+        "assigned_cities": assigned_cities,
         "country": country,
-        "city": city,
         "whatsapp_number": whatsapp_number,
         "status": "active",
         "login_attempts": 0,
@@ -933,7 +986,7 @@ async def create_user(
         record_id=str(result.inserted_id),
         record_name=full_name,
         after_value={"full_name": full_name, "mobile": mobile, "role_id": role_id, "assigned_cities": assigned_cities, "country": country,
-                     "city": city, "whatsapp_number": whatsapp_number}
+                     "whatsapp_number": whatsapp_number}
     )
 
     return {"message": "User created", "id": str(result.inserted_id)}
@@ -955,23 +1008,21 @@ async def update_user(
     _check_user_in_actor_country(user, existing)
 
     updates = {}
-    for field in ("full_name", "email", "designation", "profile_photo_url", "status", "assigned_cities"):
+    for field in ("full_name", "email", "designation", "profile_photo_url", "status"):
         if field in data:
             updates[field] = data[field]
     if "country" in data:
         updates["country"] = _validate_country_change(user, existing, data.get("country"), user_id)
 
-    # City (one city of the user's country, from the city master) and WhatsApp number (separate from the login mobile).
-    # Validated only when they change, or when the country changes under an existing city, so untouched old values never block a save.
+    # Cities (the multi-select = assigned_cities) and WhatsApp number (separate from the login mobile). Cities are validated when they
+    # change, or when the country changes under existing cities, so untouched old values never block a save.
     _final_country = str(updates.get("country", existing.get("country", "")) or "").strip().upper()
-    _old_city = str(existing.get("city", "") or "")
     _country_changed = _final_country != str(existing.get("country", "") or "").strip().upper()
-    if "city" in data:
-        _new_city = " ".join(str(data.get("city") or "").split())
-        if _new_city != _old_city or (_country_changed and _new_city):
-            updates["city"] = _clean_staff_city(_new_city, _final_country)
-    elif _country_changed and _old_city:
-        raise HTTPException(422, {"code": "city_country_mismatch", "message": "The country changed: choose a city of the new country."})
+    _old_cities = existing.get("assigned_cities") or []
+    if "assigned_cities" in data:
+        updates["assigned_cities"] = _clean_assigned_cities(data.get("assigned_cities"), _final_country, _old_cities, user, _country_changed)
+    elif _country_changed and _final_country and _old_cities and "*" not in _old_cities:
+        updates["assigned_cities"] = _clean_assigned_cities(list(_old_cities), _final_country, _old_cities, user, True)
     if "whatsapp_number" in data:
         _new_wa = _clean_whatsapp(data.get("whatsapp_number"), _final_country)
         if _new_wa != str(existing.get("whatsapp_number", "") or ""):
@@ -1016,7 +1067,6 @@ async def update_user(
         "status": existing.get("status"),
         "assigned_cities": existing.get("assigned_cities"),
         "country": existing.get("country", ""),
-        "city": existing.get("city", ""),
         "whatsapp_number": existing.get("whatsapp_number", ""),
         "role_id": str(existing.get("role_id")) if existing.get("role_id") else None
     }
