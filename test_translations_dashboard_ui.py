@@ -89,8 +89,7 @@ def test_every_api_call_in_the_ui_exists_on_the_backend():
 
 
 def test_ui_has_only_overview_and_translations_and_no_retired_workflow_controls():
-    # (the TEMPORARY Translation Transfer tab is added after these two for the one-time Arabic transfer; remove it and this line returns to a plain return)
-    assert "var t = [['overview', 'Overview'], ['strings', 'Translations']];" in JS
+    assert "return [['overview', 'Overview'], ['strings', 'Translations']];" in JS
     for retired in ("/versions", "/audit", "/package", "/approve-for-production", "/submit", "/legal/review", "/rollback",
                     "data-act=\"approve\"", "data-act=\"export\"", "data-act=\"import\"", "data-act=\"rollback\"", "data-act=\"submit\"",
                     "data-act=\"legalreview\"", "loadVersions", "renderPromotion", "loadAudit", "Roll back", "Approve for production",

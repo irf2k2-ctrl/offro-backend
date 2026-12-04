@@ -274,28 +274,9 @@ def set_language_countries(lang: str, countries, actor_id: str = "") -> list:
     if lang != BASE_LANGUAGE:
         get_language(lang)                                    # unknown_language (404) otherwise
     clean = clean_countries(countries)
-    # One atomic conditional write: it does not match while the temporary Arabic transfer holds an unexpired `transfer_freeze` on this
-    # language's mapping row (see services/translation_transfer_panel.py). The upsert then collides with the unique index on `lang`
-    # and the change is refused instead of racing the transfer. Without a freeze (always, outside that one-time transfer) this is the
-    # same write as before.
-    for attempt in (1, 2):
-        now = datetime.utcnow()                                   # fresh on EVERY attempt: a freeze that expired meanwhile must not still count as live
-        try:
-            db[LANG_COUNTRIES].update_one(
-                {"lang": lang, "$or": [{"transfer_freeze": {"$exists": False}}, {"transfer_freeze.until": {"$lt": now}}]},
-                {"$set": {"countries": clean, "updated_by": actor_id, "updated_at": now, "schema": SCHEMA}, "$unset": {"transfer_freeze": ""}},
-                upsert=True)
-            break
-        except DuplicateKeyError:
-            # Only an ACTUAL unexpired transfer freeze is reported as a lock. Any other duplicate (e.g. two first-time upserts of the same
-            # language racing) means the row now exists and is not frozen: repeat the write once, which then updates that row.
-            row = db[LANG_COUNTRIES].find_one({"lang": lang}, {"transfer_freeze": 1}) or {}
-            until = (row.get("transfer_freeze") or {}).get("until")
-            if isinstance(until, datetime) and until >= datetime.utcnow():
-                raise TranslationError("language_mapping_locked", 409, "The countries of this language are locked for a few minutes by a transfer "
-                                       "in progress. Try again shortly.")
-            if attempt == 2:
-                raise                                             # a genuine, persistent duplicate: not a transfer lock, do not mislabel it
+    db[LANG_COUNTRIES].update_one(
+        {"lang": lang}, {"$set": {"countries": clean, "updated_by": actor_id, "updated_at": datetime.utcnow(), "schema": SCHEMA}},
+        upsert=True)
     return clean
 
 
