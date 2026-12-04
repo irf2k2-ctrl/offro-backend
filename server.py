@@ -5,7 +5,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
-from routers import admin, users, public, merchant_app, popup_campaigns, webhook, wa_chat, wa_template_test, wa_campaigns, dashboard_auth, maps, smart_link
+from routers import admin, users, public, merchant_app, popup_campaigns, webhook, wa_chat, wa_template_test, wa_campaigns, dashboard_auth, maps, places, smart_link
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
 from routers import admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
@@ -55,6 +55,7 @@ app.include_router(admin_pricing.router, prefix="/admin")   # Pricing & Plans mo
 app.include_router(public_pricing.router)             # read-only country pricing for the apps: /country-pricing/{code}
 app.include_router(translations_public.router)                 # Public read-only translation API (Phase G): /translations/*
 app.include_router(maps.router)
+app.include_router(places.router)                       # /places/autocomplete, /places/details (store location picker)
 app.include_router(smart_link.router)  # /open smart link + /.well-known app-link files
 
 # ── GLOBAL JSON ERROR HANDLER ──────────────────────────────────────────────

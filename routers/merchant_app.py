@@ -199,6 +199,8 @@ def _valid_store_coordinates(lat, lng):
         lng_f = float(lng)
     except (TypeError, ValueError):
         return None, None
+    if lat_f == 0 and lng_f == 0:          # "Null Island": the placeholder of an unset location, never a real store (store location picker)
+        return None, None
     if -90 <= lat_f <= 90 and -180 <= lng_f <= 180:
         return lat_f, lng_f
     return None, None
@@ -723,6 +725,11 @@ def update_merchant_store(sid: str, data: dict, m=Depends(get_merchant)):
         upd["phone"] = _rules["phone"]
     if _rules["country"] and not store.get("country"):
         upd["country"] = _rules["country"]
+    # A blank latitude AND longitude on an edit means "location not touched" (the form resends the keys): they never wipe saved
+    # coordinates. A store that has none yet is left as it was.
+    if str(upd.get("lat", "x")).strip() == "" and str(upd.get("lng", "x")).strip() == "":
+        upd.pop("lat", None)
+        upd.pop("lng", None)
     lat_supplied = str(upd.get("lat", "")).strip() != ""
     lng_supplied = str(upd.get("lng", "")).strip() != ""
     if lat_supplied or lng_supplied:

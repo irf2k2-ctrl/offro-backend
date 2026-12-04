@@ -1093,6 +1093,8 @@ def _nominatim_reverse(lat: float, lng: float, lang: str = "en") -> dict:
         # additive: the ISO country code of the place (upper-case; "" when unknown) so an app can tell a location of ANOTHER country
         out = {"state": state, "city": city, "area": area, "address": address,
                "country": str(addr.get("country_code") or "").strip().upper()}
+        if str(addr.get("postcode") or "").strip():                            # additive, only when known: shown on the Add Store location card
+            out["postal_code"] = str(addr["postcode"]).strip()
         # Nominatim answers in the LOCAL language for a place with no name in the requested one (OSM often has no name:en for a
         # neighbourhood), and cannot tell a neighbourhood from a city: Google's typed components correct both. Coordinates/country untouched.
         from services import geo_names
