@@ -2,6 +2,7 @@
 against mocked API responses. (Security is enforced by the backend; see test_dashboard_country_access.py.)
 Run:  python -m pytest test_dashboard_country_ui.py -q -W ignore"""
 import json
+import os
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,9 +40,13 @@ def open_page(play, html, handler=None):
             return rt.abort()
         path = url.split("http://t.test", 1)[1]
         if path.startswith("/static/"):
-            try:
-                body = open(server.__file__.rsplit("/", 1)[0] + path.split("?")[0], "rb").read()
-            except OSError:
+            try:      # portable (Windows paths use "\\"): <folder of server.py>/static/... resolved with os.path, kept inside that folder
+                root = os.path.dirname(os.path.abspath(server.__file__))
+                full = os.path.abspath(os.path.join(root, *path.split("?")[0].lstrip("/").split("/")))
+                if os.path.commonpath([root, full]) != root:
+                    raise OSError("outside the project folder")
+                body = open(full, "rb").read()
+            except (OSError, ValueError):
                 return rt.fulfill(status=404, body="")
             return rt.fulfill(body=body, content_type="text/css" if path.endswith(".css") else "application/javascript")
         pd = req.post_data_buffer

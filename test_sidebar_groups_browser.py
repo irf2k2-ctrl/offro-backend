@@ -13,12 +13,12 @@ fake = sys.modules["database"].db
 ORIG = "templates/admin_dashboard.html"
 ALL = ["overview", "accounts", "stores", "influencers", "product_cards", "categories", "deals", "cities", "promo_sliders", "admin_banners",
        "popup_campaigns", "social", "wa_campaigns", "notifications", "merchant_txns", "gift_product_requests", "pricing_plans", "discounts",
-       "reviews", "wa_chat", "terms", "policies", "about", "translations", "default_images", "rbac_users", "rbac_roles", "rbac_logs"]
+       "reviews", "wa_chat", "terms", "disclaimer", "policies", "about", "translations", "default_images", "rbac_users", "rbac_roles", "rbac_logs"]
 GROUPS = {"store": ["accounts", "stores", "influencers", "product_cards", "categories", "deals", "cities"],
           "marketing": ["promo_sliders", "admin_banners", "popup_campaigns", "social", "wa_campaigns", "notifications"],
           "finance": ["merchant_txns", "gift_product_requests", "pricing_plans", "discounts"],
           "engagement": ["reviews", "wa_chat"],
-          "content": ["terms", "policies", "about", "translations", "default_images"],
+          "content": ["terms", "disclaimer", "policies", "about", "translations", "default_images"],
           "admin": ["rbac_users", "rbac_roles", "rbac_logs"]}
 
 

@@ -15,6 +15,8 @@ from bson import ObjectId
 from database import db
 from services import dashboard_country as _dc          # country access for dashboard users (Stage 4)
 from utils import countries as _countries
+from utils import phone as _phone                       # WhatsApp number of a dashboard user (same helper as the apps)
+from services import city_master as _cities             # the one city master (country-wise)
 
 router = APIRouter(prefix="/auth", tags=["Dashboard RBAC & Auth"])
 
@@ -768,6 +770,42 @@ def _validate_country_change(actor: dict, target: dict, raw, target_id: str) -> 
     return new
 
 
+_WA_MESSAGES = {
+    _phone.COUNTRY_REQUIRED: "Select a country first, or enter the WhatsApp number with its country code (+...).",
+    _phone.COUNTRY_MISMATCH: "The WhatsApp number does not belong to the selected country.",
+    _phone.NOT_MOBILE: "Enter a mobile number for WhatsApp.",
+}
+
+
+def _clean_whatsapp(value, country: str) -> str:
+    """'' (none) or the E.164 number. A bare number needs the user's country; a number with +code carries its own. Never touches `mobile`."""
+    if value is None or not str(value).strip():
+        return ""
+    r = _phone.parse(str(value), country or None)
+    if not r.ok:
+        raise HTTPException(422, {"code": "invalid_whatsapp_number",
+                                  "message": _WA_MESSAGES.get(r.error, "Enter a valid WhatsApp number for the selected country.")})
+    return r.e164
+
+
+def _clean_staff_city(value, country: str) -> str:
+    """'' (none) or the City Master name of ONE city of `country`. A city needs a country; the check is the city master's own rule."""
+    nm = " ".join(str(value or "").split())
+    if not nm:
+        return ""
+    if len(nm) > 80:
+        raise HTTPException(422, {"code": "invalid_city", "message": "City name is too long."})
+    if not country:
+        raise HTTPException(422, {"code": "city_requires_country", "message": "Select a country before choosing a city."})
+    err = _cities.check_city_in_country(nm, country, strict=True)
+    if err is not None:
+        raise HTTPException(422, {"code": getattr(err, "code", "invalid_city"), "message": str(getattr(err, "message", err))})
+    for d in _cities._same_name_docs(nm):                       # store the master's spelling of the name
+        if str(d.get("country") or "").upper() == country and d.get("name"):
+            return str(d["name"])
+    return nm
+
+
 def _serialize_user(u: dict) -> dict:
     return {
         "id": str(u["_id"]),
@@ -782,6 +820,8 @@ def _serialize_user(u: dict) -> dict:
         "assigned_cities": u.get("assigned_cities", []),
         "country": str(u.get("country") or "").strip().upper(),
         "country_name": (_countries.country_info(str(u.get("country") or "")) or {}).get("name", ""),
+        "city": u.get("city", "") or "",
+        "whatsapp_number": u.get("whatsapp_number", "") or "",
         "last_login_at": u.get("last_login_at").isoformat() if u.get("last_login_at") else None,
         "created_at": u.get("created_at").isoformat() if u.get("created_at") else None,
     }
@@ -791,6 +831,17 @@ def _serialize_user(u: dict) -> dict:
 async def list_countries(user: dict = Depends(get_current_dashboard_user)):
     """The country master (read-only), for the Country selector of the dashboard-user form. Same list as everywhere else."""
     return _countries.supported_countries()
+
+
+@router.get("/cities")
+async def list_cities_of_country(country: str = "", user: dict = Depends(get_current_dashboard_user)):
+    """Active cities of ONE country from the city master, for the City selector of the dashboard-user form (read-only, same data as
+    Admin > Cities). Needs no Cities permission: the form only offers the choice. A country-restricted user sees only its own country."""
+    iso = _dc.clean_country(country)
+    scope = _dc.scope(user)
+    if not iso or scope == _dc.INVALID_SCOPE or (scope and scope != iso):
+        return []
+    return _cities.country_cities(iso)
 
 
 @router.get("/users")
@@ -836,6 +887,9 @@ async def create_user(
             raise HTTPException(status_code=403, detail="You can only assign your own country")
         country = _actor_iso
 
+    city = _clean_staff_city(data.get("city"), country)
+    whatsapp_number = _clean_whatsapp(data.get("whatsapp_number"), country)
+
     if not (pin.isdigit() and len(pin) in (4, 6)):
         raise HTTPException(status_code=400, detail="PIN must be 4 or 6 digits")
 
@@ -858,6 +912,8 @@ async def create_user(
         "role_id": ObjectId(role_id),
         "assigned_cities": assigned_cities if assigned_cities else [],
         "country": country,
+        "city": city,
+        "whatsapp_number": whatsapp_number,
         "status": "active",
         "login_attempts": 0,
         "lockout_until": None,
@@ -876,7 +932,8 @@ async def create_user(
         "User Management", "ADD",
         record_id=str(result.inserted_id),
         record_name=full_name,
-        after_value={"full_name": full_name, "mobile": mobile, "role_id": role_id, "assigned_cities": assigned_cities, "country": country}
+        after_value={"full_name": full_name, "mobile": mobile, "role_id": role_id, "assigned_cities": assigned_cities, "country": country,
+                     "city": city, "whatsapp_number": whatsapp_number}
     )
 
     return {"message": "User created", "id": str(result.inserted_id)}
@@ -903,6 +960,22 @@ async def update_user(
             updates[field] = data[field]
     if "country" in data:
         updates["country"] = _validate_country_change(user, existing, data.get("country"), user_id)
+
+    # City (one city of the user's country, from the city master) and WhatsApp number (separate from the login mobile).
+    # Validated only when they change, or when the country changes under an existing city, so untouched old values never block a save.
+    _final_country = str(updates.get("country", existing.get("country", "")) or "").strip().upper()
+    _old_city = str(existing.get("city", "") or "")
+    _country_changed = _final_country != str(existing.get("country", "") or "").strip().upper()
+    if "city" in data:
+        _new_city = " ".join(str(data.get("city") or "").split())
+        if _new_city != _old_city or (_country_changed and _new_city):
+            updates["city"] = _clean_staff_city(_new_city, _final_country)
+    elif _country_changed and _old_city:
+        raise HTTPException(422, {"code": "city_country_mismatch", "message": "The country changed: choose a city of the new country."})
+    if "whatsapp_number" in data:
+        _new_wa = _clean_whatsapp(data.get("whatsapp_number"), _final_country)
+        if _new_wa != str(existing.get("whatsapp_number", "") or ""):
+            updates["whatsapp_number"] = _new_wa
 
     if "mobile" in data and str(data["mobile"]).strip():
         new_mobile = str(data["mobile"]).strip()
@@ -943,6 +1016,8 @@ async def update_user(
         "status": existing.get("status"),
         "assigned_cities": existing.get("assigned_cities"),
         "country": existing.get("country", ""),
+        "city": existing.get("city", ""),
+        "whatsapp_number": existing.get("whatsapp_number", ""),
         "role_id": str(existing.get("role_id")) if existing.get("role_id") else None
     }
 

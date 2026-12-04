@@ -260,6 +260,7 @@ function _secUrl(u) {
     <button type="button" class="nav-group-head" aria-expanded="false" aria-controls="nav-body-content" onclick="toggleNavGroup('content')"><span>Content &amp; Settings</span><i class="fas fa-chevron-down nav-chev" aria-hidden="true"></i></button>
     <div class="nav-group-body" id="nav-body-content"><div class="nav-group-inner">
       <a href="#" onclick="showSection('terms',this)"><i class="fas fa-file-contract fa-fw"></i> Terms & Conditions</a>
+      <a href="#" onclick="showSection('disclaimer',this)"><i class="fas fa-circle-info fa-fw"></i> Disclaimer</a>
       <a href="#" onclick="showSection('policies',this)"><i class="fas fa-shield-alt fa-fw"></i> Policies</a>
       <a href="#" onclick="showSection('about',this)"><i class="fas fa-info-circle fa-fw"></i> About Us</a>
       <a href="#" onclick="showSection('translations',this)"><i class="fas fa-language fa-fw"></i> Translations</a>
@@ -1031,6 +1032,28 @@ function _secUrl(u) {
     </div>
   </div>
 
+  <!-- DISCLAIMER (Super Admin only; stored by the Legal Documents / Translations architecture, see static/js/disclaimer.js) -->
+  <div id="section-disclaimer" class="section">
+    <div class="page-title">Disclaimer</div>
+    <div class="table-wrap" style="padding:20px;max-width:900px;">
+      <h6 style="color:var(--primary);font-weight:700;margin-bottom:6px;"><i class="fas fa-circle-info"></i> Disclaimer</h6>
+      <p style="color:var(--muted);font-size:13px;margin-bottom:14px;">Shown at the bottom of Browse All and Product Detail in the customer app. Manage the wording of every language here. Only a Super Admin can change it.</p>
+      <label class="form-label" for="dsc_lang">Language</label>
+      <select id="dsc_lang" class="form-control" style="max-width:360px;margin-bottom:12px;"><option value="en">English (source text)</option></select>
+      <div id="dsc_ref_wrap" style="display:none;margin-bottom:12px;">
+        <label class="form-label">English text (reference)</label>
+        <div id="dsc_ref" style="white-space:pre-wrap;background:#f6f6f2;border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:13px;max-height:160px;overflow:auto;"></div>
+      </div>
+      <textarea id="dsc_text" class="terms-editor" placeholder="Enter the Disclaimer text..."></textarea>
+      <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:4px;"><span id="dsc_hint"></span><span><span id="dsc_status"></span> &nbsp; <span id="dsc_count"></span></span></div>
+      <div class="mt-2" style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="dsc_save" type="button" class="btn-p">Save Disclaimer</button>
+        <button id="dsc_publish" type="button" class="btn-p" style="display:none;">Publish Translation</button>
+      </div>
+      <p id="dsc_msg" class="mt-1" style="font-size:12px;color:var(--primary);"></p>
+    </div>
+  </div>
+
   <!-- POLICIES -->
   <div id="section-policies" class="section">
     <div class="page-title">Policies</div>
@@ -1211,37 +1234,76 @@ function _secUrl(u) {
 
   <!-- SOCIAL MEDIA -->
   <div id="section-social" class="section">
+    <style>
+      #section-social .sm-wrap{max-width:640px;}
+      #section-social .sm-sub{color:var(--muted);font-size:13px;margin:-8px 0 14px;}
+      #section-social .sm-card{background:white;border:1px solid var(--border);border-radius:12px;padding:16px 18px;margin-bottom:14px;}
+      #section-social .sm-card.sm-green{background:#e6f3ea;border-color:#d4e8de;}
+      #section-social .sm-card h6{font-weight:700;color:var(--primary);margin:0 0 2px;}
+      #section-social .sm-card .sm-hint{font-size:12px;color:var(--muted);margin-bottom:10px;}
+      #section-social .sm-row{display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px solid #eef3f0;}
+      #section-social .sm-row:first-of-type{border-top:0;}
+      #section-social .sm-ico{width:38px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:18px;flex:0 0 38px;}
+      #section-social .sm-name{font-weight:700;width:90px;flex:0 0 90px;margin:0;color:var(--text);}
+      #section-social .sm-inp{position:relative;flex:1;}
+      #section-social .sm-inp i{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--muted);font-size:12px;}
+      #section-social .sm-inp input{padding-left:34px;}
+      #section-social .sm-wa{display:flex;gap:0;}
+      #section-social .sm-wa select{max-width:110px;border-radius:8px 0 0 8px;}
+      #section-social .sm-wa input{border-radius:0 8px 8px 0;}
+      #section-social .sm-info{background:#f4eee6;border-radius:10px;padding:10px 14px;font-size:12.5px;color:var(--text);display:flex;gap:10px;align-items:center;margin-bottom:14px;}
+      @media(max-width:560px){ #section-social .sm-row{flex-wrap:wrap;}#section-social .sm-name{width:auto;flex:1;}#section-social .sm-inp{flex:0 0 100%;}}
+    </style>
     <div class="page-title">Social Media Links</div>
-    <div class="table-wrap" style="padding:24px;max-width:560px;">
-      <p style="color:var(--muted);font-size:13px;margin-bottom:20px;">These links appear in the app for users to contact and follow Offro.</p>
-      <div class="mb-3">
-        <label class="form-label"><i class="fab fa-whatsapp" style="color:#25D366;"></i> WhatsApp Number</label>
-        <div class="input-group">
-          <span class="input-group-text" style="background:#25D366;color:white;border:none;">+</span>
-          <input id="sm_whatsapp" class="form-control" placeholder="919876543210 (with country code, no +)">
+    <div class="sm-wrap">
+      <p class="sm-sub">Manage social media links for each country.</p>
+      <div class="sm-card sm-green">
+        <h6><label for="sm_country" style="margin:0;">Select Country</label></h6>
+        <select id="sm_country" class="form-control" style="margin-top:8px;"></select>
+      </div>
+      <div class="sm-card">
+        <h6 id="sm_title">Social Media Links</h6>
+        <div class="sm-hint">These links will be shown to users in the selected country.</div>
+        <div class="sm-row">
+          <span class="sm-ico" style="background:#fde8f0;color:#E1306C;"><i class="fab fa-instagram"></i></span>
+          <label class="sm-name" for="sm_instagram">Instagram</label>
+          <div class="sm-inp"><i class="fas fa-link"></i><input id="sm_instagram" class="form-control" placeholder="Enter Instagram profile link" maxlength="300" autocomplete="off"></div>
         </div>
-        <small class="text-muted">Users will tap to open WhatsApp chat directly</small>
+        <div class="sm-row">
+          <span class="sm-ico" style="background:#e7effd;color:#1877F2;"><i class="fab fa-facebook-f"></i></span>
+          <label class="sm-name" for="sm_facebook">Facebook</label>
+          <div class="sm-inp"><i class="fas fa-link"></i><input id="sm_facebook" class="form-control" placeholder="Enter Facebook page link" maxlength="300" autocomplete="off"></div>
+        </div>
+        <div class="sm-row">
+          <span class="sm-ico" style="background:#fde8e8;color:#FF0000;"><i class="fab fa-youtube"></i></span>
+          <label class="sm-name" for="sm_youtube">YouTube</label>
+          <div class="sm-inp"><i class="fas fa-link"></i><input id="sm_youtube" class="form-control" placeholder="Enter YouTube channel link" maxlength="300" autocomplete="off"></div>
+        </div>
+        <div class="sm-row">
+          <span class="sm-ico" style="background:#ececec;color:#111;"><i class="fab fa-tiktok"></i></span>
+          <label class="sm-name" for="sm_tiktok">TikTok</label>
+          <div class="sm-inp"><i class="fas fa-link"></i><input id="sm_tiktok" class="form-control" placeholder="Enter TikTok profile link" maxlength="300" autocomplete="off"></div>
+        </div>
+        <div id="sm_source" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
       </div>
-      <div class="mb-3">
-        <label class="form-label"><i class="fab fa-facebook" style="color:#1877F2;"></i> Facebook URL</label>
-        <input id="sm_facebook" class="form-control" placeholder="https://facebook.com/yourpage">
+      <div class="sm-card sm-green">
+        <div style="display:flex;gap:12px;align-items:center;margin-bottom:10px;">
+          <i class="fab fa-whatsapp" style="color:#25D366;font-size:34px;"></i>
+          <div><h6 style="margin:0;">Global WhatsApp Contact</h6><div id="sm_wa_note" class="sm-hint" style="margin:0;">Used globally for all countries.</div></div>
+        </div>
+        <div class="sm-wa">
+          <select id="sm_wa_dial" class="form-control" aria-label="Country code"></select>
+          <input id="sm_whatsapp" class="form-control" placeholder="Enter WhatsApp number" inputmode="numeric" autocomplete="off">
+        </div>
       </div>
-      <div class="mb-3">
-        <label class="form-label"><i class="fab fa-instagram" style="color:#E1306C;"></i> Instagram URL</label>
-        <input id="sm_instagram" class="form-control" placeholder="https://instagram.com/yourhandle">
-      </div>
-      <div class="mb-3">
-        <label class="form-label"><i class="fab fa-youtube" style="color:#FF0000;"></i> YouTube URL</label>
-        <input id="sm_youtube" class="form-control" placeholder="https://youtube.com/@yourchannel">
-      </div>
-      <button class="btn-p" onclick="saveSocialLinks()"><i class="fas fa-save"></i> Save Social Links</button>
-      <p id="social_msg" class="mt-2" style="font-size:12px;color:var(--primary);"></p>
+      <div class="sm-info"><i class="fas fa-circle-info" style="font-size:20px;color:var(--primary);"></i><span>Social media links change based on the selected country.<br>WhatsApp contact remains global.</span></div>
+      <button id="sm_save" type="button" class="btn-p" style="width:100%;padding:12px;font-size:15px;" disabled>Save Changes</button>
+      <p id="sm_msg" class="mt-2" style="font-size:12px;color:var(--primary);"></p>
     </div>
   </div>
 
 
     
-
     <!-- ADMIN BANNERS SECTION -->
   <div id="section-admin_banners" class="section">
     <div class="nu-watermark" aria-hidden="true">NOT IN USE</div>
@@ -2031,9 +2093,21 @@ function _secUrl(u) {
           </div>
           <div class="col-md-6">
             <label class="form-label-custom">Country</label>
-            <select id="rbac_user_country" class="form-control"><option value="">All countries (no country restriction)</option></select>
+            <select id="rbac_user_country" class="form-control" onchange="rbacLoadCityOptions(this.value, '')"><option value="">All countries (no country restriction)</option></select>
             <small style="color:var(--muted)">A user with a country only sees and manages data of that country, on top of the assigned cities. Leave empty for no country restriction.</small>
             <div id="rbac_user_country_err" style="color:var(--danger);font-size:12px"></div>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label-custom">City</label>
+            <select id="rbac_user_city" class="form-control" disabled><option value="">Select a country first</option></select>
+            <small id="rbac_user_city_hint" style="color:var(--muted)">The city of this user, from the city master of the selected country. Separate from Assigned Cities.</small>
+            <div id="rbac_user_city_err" style="color:var(--danger);font-size:12px"></div>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label-custom">WhatsApp Number</label>
+            <input id="rbac_user_whatsapp" class="form-control" placeholder="e.g. +9665XXXXXXXX or the number of the selected country" maxlength="20" inputmode="tel" oninput="this.value=this.value.replace(/[^0-9+ ]/g,'')">
+            <small style="color:var(--muted)">Optional. Kept separately from the login mobile number above.</small>
+            <div id="rbac_user_whatsapp_err" style="color:var(--danger);font-size:12px"></div>
           </div>
           <div class="col-12">
             <label class="form-label-custom">Assigned Cities</label>
@@ -2651,7 +2725,7 @@ const RBAC_SECTION_MAP = {
   "Translations":      ["translations"],
   "Default Images":    ["default_images"],
   "User Management":   ["rbac_users","rbac_roles","rbac_logs"],
-  "__super_admin_only": ["about","overview"]
+  "__super_admin_only": ["about","overview","disclaimer"]
 };
 
 function _rbacCanView(sectionId) {
@@ -2933,7 +3007,7 @@ function showSection(name, el){
   if(name==="pricing_plans" && window.PricingPlans) PricingPlans.open();
   if(name==="terms") loadTerms();
   if(name==="policies") loadPolicies();
-  if(name==="social") loadSocialLinks();
+  if(name==="social" && window.SocialLinks) SocialLinks.open();
   // merchant_txns handled by script block 5 override
   if(name==="discounts") loadDiscounts();
   if(name==="influencers") loadInfluencers();
@@ -2945,6 +3019,7 @@ function showSection(name, el){
   if(name==="wa_chat") loadWaChats();
   if(name==="wa_campaigns" && window.WaCampaigns) WaCampaigns.open();
   if(name==="translations" && window.Translations) Translations.open();
+  if(name==="disclaimer" && window.DisclaimerAdmin) DisclaimerAdmin.open();
   if(name==="popup_campaigns") loadPopupCampaigns();
   if(name==="rbac_users") rbacLoadUsers();
   if(name==="rbac_roles") rbacLoadRoles();
@@ -3103,28 +3178,6 @@ function populateCategoryDropdown(sel){
 }
 
 // ===== SOCIAL MEDIA =====
-async function loadSocialLinks(){
-  let r=await fetch("/admin/social",{credentials:"include"});
-  if(!r.ok) return;
-  let d=await r.json();
-  document.getElementById("sm_whatsapp").value=d.whatsapp||"";
-  document.getElementById("sm_facebook").value=d.facebook||"";
-  document.getElementById("sm_instagram").value=d.instagram||"";
-  document.getElementById("sm_youtube").value=d.youtube||"";
-}
-async function saveSocialLinks(){
-  let data={
-    whatsapp:document.getElementById("sm_whatsapp").value.trim(),
-    facebook:document.getElementById("sm_facebook").value.trim(),
-    instagram:document.getElementById("sm_instagram").value.trim(),
-    youtube:document.getElementById("sm_youtube").value.trim(),
-  };
-  let r=await fetch("/admin/social",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),credentials:"include"});
-  let el=document.getElementById("social_msg");
-  el.innerText=r.ok?"✅ Saved!":"❌ Error saving";
-  setTimeout(()=>el.innerText="",3000);
-}
-
 // ===== POLICIES =====
 async function loadPolicies(){
   for(let t of ["privacy","refund","kyc"]){
@@ -10433,6 +10486,28 @@ async function rbacLoadUsers() {
   } catch (e) { console.error("rbacLoadUsers", e); }
 }
 
+let _rbacCitySeq = 0;
+async function rbacLoadCityOptions(iso, selected) {
+  // City dropdown: only the cities of the selected country, from the city master (GET /admin/auth/cities). Re-run on every country change.
+  let sel = document.getElementById("rbac_user_city"), hint = document.getElementById("rbac_user_city_hint");
+  let seq = ++_rbacCitySeq;
+  document.getElementById("rbac_user_city_err").innerText = "";
+  if (!iso) { sel.innerHTML = '<option value="">Select a country first</option>'; sel.disabled = true; return; }
+  sel.disabled = true; sel.innerHTML = '<option value="">Loading cities...</option>';
+  let list = [];
+  try {
+    let res = await fetch("/admin/auth/cities?country=" + encodeURIComponent(iso), { credentials: "include" });
+    list = res.ok ? await res.json() : [];
+  } catch (e) { console.error("rbac cities", e); }
+  if (seq !== _rbacCitySeq) return;                         // a newer country choice replaced this request
+  let names = list.map(c => c.name);
+  if (selected && !names.includes(selected)) names.unshift(selected);   // keep a saved city that is no longer an active master city
+  if (!names.length) { sel.innerHTML = '<option value="">No cities available for this country</option>'; sel.disabled = true; return; }
+  sel.innerHTML = '<option value="">Select city...</option>' + names.map(n => '<option value="' + escHtml(n) + '">' + escHtml(n) + '</option>').join("");
+  sel.value = selected || "";
+  sel.disabled = false;
+}
+
 async function rbacShowUserModal(userId) {
   document.getElementById("rbac_user_id").value = userId || "";
   document.getElementById("rbacUserModalTitle").innerText = userId ? "Edit User" : "Add Dashboard User";
@@ -10482,6 +10557,8 @@ async function rbacShowUserModal(userId) {
       document.getElementById("rbac_user_role").value = u.role_id || "";
       document.getElementById("rbac_user_status").value = u.status || "active";
       document.getElementById("rbac_user_country").value = u.country || "";
+      document.getElementById("rbac_user_whatsapp").value = u.whatsapp_number || "";
+      await rbacLoadCityOptions(u.country || "", u.city || "");
       for (let c of (u.assigned_cities || [])) {
         let chk = document.querySelector('.rbac-city-chk[value="' + c + '"]');
         if (chk) chk.checked = true;
@@ -10494,7 +10571,10 @@ async function rbacShowUserModal(userId) {
     document.getElementById("rbac_user_email").value = "";
     document.getElementById("rbac_user_status").value = "active";
     document.getElementById("rbac_user_country").value = "";
+    document.getElementById("rbac_user_whatsapp").value = "";
+    await rbacLoadCityOptions("", "");
   }
+  document.getElementById("rbac_user_whatsapp_err").innerText = "";
 
   new bootstrap.Modal(document.getElementById("rbacUserModal")).show();
 }
@@ -10521,7 +10601,8 @@ async function rbacSaveUser() {
   }
 
   let country = document.getElementById("rbac_user_country").value;
-  let body = { full_name: name, mobile, designation, email: email || null, role_id: roleId, status, assigned_cities: cities, country: country };
+  let body = { full_name: name, mobile, designation, email: email || null, role_id: roleId, status, assigned_cities: cities, country: country,
+               city: document.getElementById("rbac_user_city").value, whatsapp_number: document.getElementById("rbac_user_whatsapp").value.trim() };
   if (pin) body.pin = pin;  // only sent if non-empty
 
   try {
@@ -10532,7 +10613,9 @@ async function rbacSaveUser() {
     if (!res.ok) {
       let d = data.detail;
       let msg = (d && typeof d === "object") ? (d.message || d.code || "Failed to save user") : (d || "Failed to save user");
-      document.getElementById("rbac_user_country_err").innerText = /country/i.test(String(msg)) ? msg : "";
+      document.getElementById("rbac_user_country_err").innerText = /country/i.test(String(msg)) && !/whatsapp|city/i.test(String(msg)) ? msg : "";
+      document.getElementById("rbac_user_city_err").innerText = /city/i.test(String(msg)) ? msg : "";
+      document.getElementById("rbac_user_whatsapp_err").innerText = /whatsapp/i.test(String(msg)) ? msg : "";
       alert(msg); return;
     }
     bootstrap.Modal.getInstance(document.getElementById("rbacUserModal")).hide();
@@ -10730,6 +10813,8 @@ function rbacLogsNext() { rbacLogSkip += rbacLogLimit; rbacLoadLogs(); }
 <script src="/static/js/translations.js?v=h5"></script>
 <script src="/static/js/pricing_plans.js?v=pp4"></script>
 <script src="/static/js/cities.js?v=c1"></script>
+<script src="/static/js/disclaimer.js?v=d1"></script>
+<script src="/static/js/social_links.js?v=s1"></script>
 
 </body>
 </html>

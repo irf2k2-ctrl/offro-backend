@@ -11,6 +11,7 @@ from services import default_images as _di          # country mapping for Defaul
 from utils import countries as _countries_mod
 from services import payment_country as _pcountry
 from services import dashboard_country as _dc        # Dashboard user country access (Stage 4)
+from services import social_links as _social         # country-wise social links + global WhatsApp
 
 # In-memory cache for /stores list (15-second TTL)
 _store_cache = {"data": None, "ts": 0.0}
@@ -2558,13 +2559,83 @@ def get_social(a=Depends(get_current_admin)):
 @router.put("/social")
 @router.post("/social")
 def save_social(body: dict, a=Depends(get_current_admin)):
+    """The pre-country endpoint, kept for older dashboard pages. The global WhatsApp number can only be CHANGED by a Super Admin; the
+    facebook / instagram / youtube values are India's fallback links (the country-wise screen edits them per country)."""
     _check_perm(a, "Settings", "edit")
+    if "whatsapp" in body and str(body.get("whatsapp") or "") != str((db.settings.find_one({"key": "social_links"}) or {}).get("whatsapp", "") or ""):
+        _require_system_super_admin(a, "The global WhatsApp number can only be changed by a Super Admin")
     db.settings.update_one(
         {"key": "social_links"},
         {"$set": {"key": "social_links", **{k: body.get(k,"") for k in ["whatsapp","facebook","instagram","youtube"]}, "updated_at": datetime.utcnow()}},
         upsert=True
     )
     return {"ok": True}
+
+
+# --- country-wise social links + the ONE global WhatsApp number (services/social_links.py) ---
+def _is_system_super_admin(a) -> bool:
+    role = a.get("role") if isinstance(a.get("role"), dict) else {}
+    return a.get("role_name") == "Super Admin" and role.get("is_system_role") is True
+
+
+def _require_system_super_admin(a, message="Only a Super Admin can do this"):
+    if not _is_system_super_admin(a):
+        raise HTTPException(403, message)
+
+
+def _social_http(e: _social.SocialError) -> HTTPException:
+    return HTTPException(e.status, {"code": e.code, "message": e.message, "field": e.field})
+
+
+def _social_country(a, iso) -> str:
+    """The country this admin may work on: a valid supported code, inside the country restriction of the admin."""
+    try:
+        code = _social.normalize_country(iso)
+    except _social.SocialError as e:
+        raise _social_http(e)
+    if not code:
+        raise HTTPException(422, {"code": "invalid_country", "message": "Select a country.", "field": "country"})
+    scope = _dc.scope(a)
+    if scope and scope != code:
+        raise HTTPException(403, "You can only manage the social links of your own country")
+    return code
+
+
+@router.get("/social/countries")
+def social_countries(a=Depends(get_current_admin)):
+    """Countries offered by the Social Media screen (the one country master); a country-restricted admin sees only its own."""
+    scope = _dc.scope(a)
+    if scope == _dc.INVALID_SCOPE:
+        return []
+    return _social.selectable_countries(scope)
+
+
+@router.get("/social/countries/{iso}")
+def social_get_country(iso: str, a=Depends(get_current_admin)):
+    code = _social_country(a, iso)
+    return {"country": code, **_social.country_links(code)}
+
+
+@router.put("/social/countries/{iso}")
+def social_save_country(iso: str, body: dict, a=Depends(get_current_admin)):
+    _check_perm(a, "Settings", "edit")
+    code = _social_country(a, iso)
+    try:
+        links = _social.save_country(code, body, str(a.get("_id")))
+    except _social.SocialError as e:
+        raise _social_http(e)
+    return {"ok": True, "country": code, **links}
+
+
+@router.put("/social/whatsapp")
+def social_save_whatsapp(body: dict, a=Depends(get_current_admin)):
+    """The ONE global WhatsApp number (never per country). Super Admin only."""
+    _require_system_super_admin(a, "The global WhatsApp number can only be changed by a Super Admin")
+    try:
+        wa = _social.save_whatsapp(body.get("whatsapp"), str(a.get("_id")))
+    except _social.SocialError as e:
+        raise _social_http(e)
+    return {"ok": True, "whatsapp": wa}
 
 
 # ===================== DISCOUNT CODES =====================

@@ -1126,14 +1126,11 @@ def get_policy(policy_type: str, lang: str = ""):
 
 # =================== SOCIAL LINKS (public) ===================
 @router.get("/social")
-def get_social_public():
-    doc = db.settings.find_one({"key": "social_links"}) or {}
-    return {
-        "whatsapp":  doc.get("whatsapp", ""),
-        "facebook":  doc.get("facebook", ""),
-        "instagram": doc.get("instagram", ""),
-        "youtube":   doc.get("youtube", ""),
-    }
+def get_social_public(country: str = None):
+    """Without `country` exactly the answer older apps always got. With `country` (new apps): that country's links + the one global
+    WhatsApp number; India without its own configuration keeps the existing links, any other country without one gets none."""
+    from services import social_links as _social
+    return _social.public_links(country)
 
 # =================== CATEGORIES ===================
 # /categories handled above
