@@ -454,8 +454,6 @@ class TestStaticSafety:
             p = os.path.join(root, base)
             files = [p] if p.endswith(".py") else [os.path.join(p, f) for f in os.listdir(p) if f.endswith(".py")]
             for f in files:
-                if os.path.basename(f) in ("translation_transfer.py", "translation_transfer_panel.py"):
-                    continue          # the TEMPORARY dashboard transfer panel deliberately reuses the script; delete these two files and this exemption after the transfer
                 assert "transfer_translations" not in open(f, encoding="utf-8").read(), f
 
 
