@@ -220,7 +220,7 @@ def _require_store_location(*, lat, lng, city, state):
         raise HTTPException(
             400,
             "A valid store location (latitude, longitude, state and city) is required. "
-            "Use \"Use Current Location\" or paste a Google Maps link to set the store's "
+            "Use \"Use Current Location\" or \"Pick on map\" to set the store's "
             "actual location.",
         )
     return lat_f, lng_f
