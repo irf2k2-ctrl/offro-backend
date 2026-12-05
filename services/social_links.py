@@ -4,13 +4,13 @@ Storage (collection `settings`, no schema change, no migration)
   {key: "social_links"}                 the EXISTING document. `whatsapp` is the ONE global WhatsApp number (never per country).
                                         Its facebook / instagram / youtube are the links that were configured before countries existed
                                         (those were India's): they remain India's fallback when India has no country document.
-  {_id: "social_links_country:SA", key: "social_links_country", country: "SA", instagram, facebook, youtube, tiktok}
+  {_id: "social_links_country:SA", key: "social_links_country", country: "SA", instagram, facebook, youtube, tiktok, website}
                                         one document per country; the fixed _id makes the first save of a country atomic (no duplicates) and
                                         a save of one country can never touch another.
 
 Public answer (GET /social)
   no `country`  exactly the existing answer (whatsapp, facebook, instagram, youtube) - older apps are unchanged.
-  `country`     the same keys + tiktok + country. India without its own document -> the existing links; any other country without a document
+  `country`     the same keys + tiktok + website + country. India without its own document -> the existing links; any other country without a document
                 -> no links (empty strings), never another country's.
 """
 import re
@@ -23,11 +23,11 @@ from utils import countries as _countries
 
 KEY_GLOBAL = "social_links"
 KEY_COUNTRY = "social_links_country"
-PLATFORMS = ("instagram", "facebook", "youtube", "tiktok")
+PLATFORMS = ("instagram", "facebook", "youtube", "tiktok", "website")
 URL_MAX = 300
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", re.I)
 _OTHER_SCHEME = re.compile(r"^[a-z][a-z0-9+.\-]*:(?!\d)", re.I)          # javascript:, mailto:, data: ... (not host:port)
-LABELS = {"instagram": "Instagram", "facebook": "Facebook", "youtube": "YouTube", "tiktok": "TikTok"}
+LABELS = {"instagram": "Instagram", "facebook": "Facebook", "youtube": "YouTube", "tiktok": "TikTok", "website": "Website"}
 
 
 class SocialError(Exception):
@@ -95,14 +95,14 @@ def whatsapp() -> str:
 
 
 def country_links(iso: str) -> dict:
-    """{instagram, facebook, youtube, tiktok, source}. source: 'country' (its own document), 'legacy_india' (India without a document: the
+    """{instagram, facebook, youtube, tiktok, website, source}. source: 'country' (its own document), 'legacy_india' (India without a document: the
     links configured before countries existed) or 'none'."""
     doc = _country_doc(iso)
     if doc:
         return {**{p: _s(doc, p) for p in PLATFORMS}, "source": "country"}
     if iso == "IN":
         g = _global_doc()
-        return {"instagram": _s(g, "instagram"), "facebook": _s(g, "facebook"), "youtube": _s(g, "youtube"), "tiktok": "", "source": "legacy_india"}
+        return {"instagram": _s(g, "instagram"), "facebook": _s(g, "facebook"), "youtube": _s(g, "youtube"), "tiktok": "", "website": "", "source": "legacy_india"}
     return {**{p: "" for p in PLATFORMS}, "source": "none"}
 
 
@@ -117,7 +117,7 @@ def public_links(country) -> dict:
     except SocialError:
         iso = ""
     links = country_links(iso) if iso else {**{p: "" for p in PLATFORMS}}
-    return {"whatsapp": base["whatsapp"], **{p: links[p] for p in ("facebook", "instagram", "youtube", "tiktok")}, "country": iso}
+    return {"whatsapp": base["whatsapp"], **{p: links[p] for p in ("facebook", "instagram", "youtube", "tiktok", "website")}, "country": iso}
 
 
 def save_country(iso: str, body: dict, actor_id: str) -> dict:

@@ -70,6 +70,16 @@ class TestPublic:
         jo = web.get("/social", params={"country": "JO"}).json()
         assert sa["instagram"] == "https://ig.com/sa" and sa["tiktok"] == "https://tiktok.com/@sa" and jo["instagram"] == "https://ig.com/jo" and jo["tiktok"] == ""
 
+    def test_website_is_country_wise_cleaned_and_never_leaks_to_another_country(self):
+        assert put("SA", {"website": "sa.example.com"}).status_code == 200
+        assert put("JO", {"website": "https://jo.example.com/home"}).status_code == 200
+        assert web.get("/social", params={"country": "SA"}).json()["website"] == "https://sa.example.com"
+        assert web.get("/social", params={"country": "jo"}).json()["website"] == "https://jo.example.com/home"
+        assert web.get("/social", params={"country": "IN"}).json()["website"] == ""          # India has nothing configured: no other country's site
+        assert "website" not in web.get("/social").json()                                    # the answer without a country is unchanged
+        assert put("SA", {"website": "javascript:alert(1)"}).status_code == 422                # only web addresses
+        assert web.get("/social", params={"country": "SA"}).json()["website"] == "https://sa.example.com"
+
     def test_india_own_config_replaces_legacy_even_when_blank(self):
         DB.settings.insert_one({"key": "social_links", "facebook": "https://fb.com/o"})
         assert put("IN", {"instagram": "https://ig.com/in"}).status_code == 200

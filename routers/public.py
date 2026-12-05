@@ -1134,6 +1134,15 @@ def get_social_public(country: str = None):
     from services import social_links as _social
     return _social.public_links(country)
 
+# =================== ASSOCIATE CONTACT (public, narrow) ===================
+@router.get("/support/associate")
+def get_support_associate(country: str = None, city: str = None):
+    """Profile > Contact OffrO: the WhatsApp number of the OffrO Associate assigned (User Management) to this city AND country, as digits.
+    {"available": false} when there is none (no country-only match, no global-number fallback). Nothing else about the associate is returned."""
+    from services import associate_contact as _assoc
+    wa = _assoc.whatsapp_for(country, city)
+    return {"available": True, "whatsapp": wa} if wa else {"available": False}
+
 # =================== CATEGORIES ===================
 # /categories handled above
 

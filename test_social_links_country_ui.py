@@ -6,8 +6,8 @@ from test_dashboard_country_ui import html, open_page, pw  # noqa: F401
 
 COUNTRIES = [{"iso": "IN", "name": "India", "dial": "91", "flag": "🇮🇳", "configured": False},
              {"iso": "SA", "name": "Saudi Arabia", "dial": "966", "flag": "🇸🇦", "configured": True}]
-LINKS = {"IN": {"country": "IN", "instagram": "https://ig.com/in", "facebook": "", "youtube": "", "tiktok": "", "source": "legacy_india"},
-         "SA": {"country": "SA", "instagram": "", "facebook": "https://fb.com/sa", "youtube": "", "tiktok": "https://tiktok.com/@sa", "source": "country"}}
+LINKS = {"IN": {"country": "IN", "instagram": "https://ig.com/in", "facebook": "", "youtube": "", "tiktok": "", "website": "", "source": "legacy_india"},
+         "SA": {"country": "SA", "instagram": "", "facebook": "https://fb.com/sa", "youtube": "", "tiktok": "https://tiktok.com/@sa", "website": "https://sa.example.com", "source": "country"}}
 
 
 def handler(state):
@@ -61,7 +61,7 @@ def test_save_sends_only_selected_country_and_unchanged_whatsapp_is_not_resent(h
         pg.fill("#sm_youtube", "https://yt.com/sa"); pg.click("#sm_save")
         pg.wait_for_function("document.getElementById('sm_msg').textContent === 'Saved.'")
         put = next(c for c in calls if c[0] == "PUT" and c[1] == "/admin/social/countries/SA")
-        assert json.loads(put[2]) == {"instagram": "", "facebook": "https://fb.com/sa", "youtube": "https://yt.com/sa", "tiktok": "https://tiktok.com/@sa"}
+        assert json.loads(put[2]) == {"instagram": "", "facebook": "https://fb.com/sa", "youtube": "https://yt.com/sa", "tiktok": "https://tiktok.com/@sa", "website": "https://sa.example.com"}
         assert not any(c[1] == "/admin/social/whatsapp" for c in calls)
         b.close()
 

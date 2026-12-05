@@ -6,7 +6,7 @@
  *   PUT  /admin/social/whatsapp             change the global WhatsApp number (Super Admin only)
  * Selecting a country never changes another country's links; the WhatsApp card does not depend on the selected country. */
 (function () {
-  var PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
+  var PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok', 'website'];
   var st = { countries: [], iso: '', loaded: false, seq: 0, wa: '', canWa: false };
   function $(id) { return document.getElementById(id); }
   function isSuper() { return !!(window._rbacMe && window._rbacMe.role === 'Super Admin'); }
