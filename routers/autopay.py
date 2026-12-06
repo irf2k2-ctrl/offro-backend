@@ -96,6 +96,22 @@ def autopay_eligibility(m=Depends(get_merchant)):
     return {"available": True, "max_amount": AP.MAX_UPI_AUTOPAY_PAISE / 100, "plans": list(AP.PLAN_CYCLES)}
 
 
+def _log_subscribe_failure(e, stage, plan, kid, cached):
+    """Why AutoPay could not start (the app only ever sees one generic 502). Logs the failing stage, exception class, Razorpay's HTTP status and
+    its public error code / description (e.g. 'The id provided does not exist'), the key MODE (live/test - never the key itself) and whether a
+    cached Plan id was used. Never a key, secret, header, request body or customer data."""
+    resp = getattr(e, "response", None)
+    code = desc = None
+    try:
+        err = (resp.json() or {}).get("error") or {}
+        code, desc = str(err.get("code"))[:40], str(err.get("description"))[:200]
+    except Exception:
+        pass
+    _alog("SUBSCRIBE", outcome="failed", stage=stage, plan=plan, exc=type(e).__name__, http=getattr(resp, "status_code", None),
+          rzp_code=code, rzp_description=desc, key_mode=("live" if str(kid).startswith("rzp_live_") else "test" if str(kid).startswith("rzp_test_") else "unknown"),
+          plan_cached=bool(cached), plan_id_tail=_tail((cached or {}).get("razorpay_plan_id"), 6))
+
+
 @merchant_router.post("/autopay/subscribe")
 def autopay_subscribe(data: dict, m=Depends(get_merchant)):
     if not _india_inr(m):
@@ -147,15 +163,18 @@ def autopay_subscribe(data: dict, m=Depends(get_merchant)):
         except Exception:
             pass
 
+    stage = "plan"
     try:
         plan_id = AP.get_or_create_plan(db, _rzp, plan, q["paise"])
+        stage = "subscription"
         _period, _interval, count = AP.PLAN_CYCLES[plan]
         rs = _rzp("POST", "/v1/subscriptions", {"plan_id": plan_id, "total_count": count, "quantity": 1, "customer_notify": 1,
                                                   "notes": {"offro_merchant_id": str(mid), "offro_store_id": store_id, "offro_plan": plan,
                                                              "offro_kind": AP.KIND}})
     except HTTPException:
         raise
-    except Exception:
+    except Exception as e:
+        _log_subscribe_failure(e, stage, plan, kid, db.razorpay_plans.find_one({"key": f"{plan}:{q['paise']}"}))
         raise HTTPException(502, "Could not start AutoPay right now. Please try again or use Pay Once.")
     rsid = rs.get("id")
     if not rsid:

@@ -1046,3 +1046,36 @@ def test_status_reports_the_invoice_number_once_the_first_payment_is_recorded(wo
     hook("subscription.charged", pid=P1)
     st = c.get(f"/merchant/autopay/status?store_id={sid}", headers=HA).json()["autopay"]
     assert st["invoice_no"].startswith("LS-") and st["activated"] is True and st["status"] == "active"
+
+
+def test_a_failed_subscribe_is_logged_with_razorpays_reason_and_no_secrets(world, capsys):
+    """Diagnostics only: the app still gets the same generic 502; the log says which stage / Razorpay error (plan id of another key mode)."""
+    rz, _ = world
+    sid = store()
+    import services.autopay as _AP
+    paise = _AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month", "amount_paise": paise})
+
+    class E(Exception):
+        class response:
+            status_code = 400
+            @staticmethod
+            def json():
+                return {"error": {"code": "BAD_REQUEST_ERROR", "description": "The id provided does not exist"}}
+    orig = rz.__call__
+    def boom(method, path, body=None):
+        if path == "/v1/subscriptions":
+            raise E("x")
+        return orig(method, path, body)
+    import routers.autopay as RA
+    RA._rzp, saved = boom, RA._rzp
+    try:
+        capsys.readouterr()
+        r = c.post("/merchant/autopay/subscribe", json={"store_id": sid, "plan": "1month", "from_date": "2026-12-06"}, headers=HA)
+    finally:
+        RA._rzp = saved
+    assert r.status_code == 502 and "Could not start AutoPay" in r.json()["detail"]
+    rows, raw = _lines(capsys, "SUBSCRIBE")
+    assert rows[0]["stage"] == "subscription" and rows[0]["http"] == 400 and rows[0]["plan_cached"] is True
+    assert rows[0]["rzp_description"] == "The id provided does not exist" and rows[0]["key_mode"] in ("live", "test", "unknown")
+    assert "rzp_" not in raw.replace("rzp_code", "").replace("rzp_description", "")
