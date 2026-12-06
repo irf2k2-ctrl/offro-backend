@@ -7,6 +7,8 @@
   GET  /merchant/autopay/status               current mandate + any failure / cancellation notice for a store
   POST /webhooks/razorpay                     signed, idempotent Razorpay webhook (the authority for recurring charges)
 Pay Once (/merchant/subscribe, /merchant/subscribe/verify) is not touched."""
+import contextvars
+import functools
 import json
 from datetime import datetime, timedelta
 
@@ -18,9 +20,22 @@ from database import db
 from routers.merchant_app import get_merchant, _mid, _log_tx, _razorpay_request, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET
 import routers.merchant_app as _MA
 from services import autopay as AP
+from services import autopay_diag as AD
 from services import country_context as _cc
 
-merchant_router = APIRouter(prefix="/merchant", tags=["Merchant AutoPay"])
+_CORR = contextvars.ContextVar("autopay_corr", default="-")      # correlation id of the current request (client-supplied or generated)
+_REQ = contextvars.ContextVar("autopay_req", default=None)         # per-request mutable diagnostic scratch (stage, plan source, failure ...)
+
+
+async def _begin(request: Request):
+    """Router dependency (async so the values reach the sync endpoint): correlation id + whether the caller asked for diagnostics."""
+    corr = AD.clean_corr(request.headers.get("x-correlation-id"))
+    _CORR.set(corr)
+    AD.register_secrets(*_keys(), AP.webhook_secret())
+    _REQ.set({"corr": corr, "asked": request.headers.get("x-autopay-diag", "").strip() == "1", "stage": "request"})
+
+
+merchant_router = APIRouter(prefix="/merchant", tags=["Merchant AutoPay"], dependencies=[Depends(_begin)])
 # request keys that identify a NON-store payment; AutoPay refuses them outright
 _NON_STORE_KEYS = ("banner_id", "banner_order_id", "product_id", "product_order_id", "booking_id", "appointment_id", "service_id",
                    "daily_service_id", "order_id", "meal_plan_id", "customer_id", "user_id")
@@ -54,6 +69,7 @@ def _alog(kind: str, **fields) -> None:
     SAFE BY CONSTRUCTION: callers pass reason codes, status words, key NAMES, lengths and masked / shortened ids only - never a secret,
     signature value, request body, phone, name or other customer data."""
     try:
+        fields.setdefault("corr", _CORR.get())
         print(f"[AUTOPAY_{kind}] " + json.dumps(fields, default=str, sort_keys=True), flush=True)
     except Exception:
         pass
@@ -89,6 +105,13 @@ def _public_mandate(md):
 @merchant_router.get("/autopay/eligibility")
 def autopay_eligibility(m=Depends(get_merchant)):
     kid, ksec = _keys()
+    out = _eligibility(m, kid, ksec)
+    if AD.authorised(m, _mid(m)):            # tells an authorised tester's app that diagnostics may be switched on; nothing else changes
+        out["diag"] = {"authorised": True, "mode": AD.mode(kid), "environment": AD.environment()}
+    return out
+
+
+def _eligibility(m, kid, ksec):
     if not _india_inr(m):
         return {"available": False, "reason": "country"}
     if not (kid and ksec) or not AP.enabled():
@@ -96,23 +119,128 @@ def autopay_eligibility(m=Depends(get_merchant)):
     return {"available": True, "max_amount": AP.MAX_UPI_AUTOPAY_PAISE / 100, "plans": list(AP.PLAN_CYCLES)}
 
 
-def _log_subscribe_failure(e, stage, plan, kid, cached):
-    """Why AutoPay could not start (the app only ever sees one generic 502). Logs the failing stage, exception class, Razorpay's HTTP status and
-    its public error code / description (e.g. 'The id provided does not exist'), the key MODE (live/test - never the key itself) and whether a
-    cached Plan id was used. Never a key, secret, header, request body or customer data."""
-    resp = getattr(e, "response", None)
-    code = desc = None
-    try:
-        err = (resp.json() or {}).get("error") or {}
-        code, desc = str(err.get("code"))[:40], str(err.get("description"))[:200]
-    except Exception:
-        pass
-    _alog("SUBSCRIBE", outcome="failed", stage=stage, plan=plan, exc=type(e).__name__, http=getattr(resp, "status_code", None),
-          rzp_code=code, rzp_description=desc, key_mode=("live" if str(kid).startswith("rzp_live_") else "test" if str(kid).startswith("rzp_test_") else "unknown"),
-          plan_cached=bool(cached), plan_id_tail=_tail((cached or {}).get("razorpay_plan_id"), 6))
+@merchant_router.get("/autopay/diagnostic")
+def autopay_diagnostic(store_id: str = "", probe: int = 0, m=Depends(get_merchant)):
+    """Read-only environment / configuration / state report for authorised testers (404 for everyone else). `probe=1` makes ONE read-only
+    GET to Razorpay (list plans, count 1) to prove the credentials, TLS and Subscriptions capability - it creates and changes nothing."""
+    mid = _mid(m)
+    if not AD.authorised(m, mid):
+        raise HTTPException(404, "Not found")
+    kid, ksec = _keys()
+    el = _eligibility(m, kid, ksec)
+    cache = {"TEST": 0, "LIVE": 0, "unrecorded": 0}
+    for d in db.razorpay_plans.find({}, {"mode": 1}).limit(200):
+        cache[d.get("mode") if d.get("mode") in ("TEST", "LIVE") else "unrecorded"] += 1
+    out = {"corr": _CORR.get(), "environment": AD.environment(), "mode": AD.mode(kid), "keys_configured": bool(kid and ksec),
+           "eligibility": el, "webhook_secret_configured": bool(AP.webhook_secret()), "autopay_disabled_flag": not AP.enabled() and bool(AP.webhook_secret()),
+           "plan_cache_by_mode": cache,
+           "webhook_events": {"errors_total": db.razorpay_webhook_events.count_documents({"status": "error"}),
+                              "received_total": db.razorpay_webhook_events.count_documents({})}}
+    if store_id:
+        md = db.autopay_mandates.find_one({"store_id": store_id, "merchant_id": mid}, sort=[("created_at", -1)])
+        if md:
+            row = db.subscriptions.find_one({"_id": md.get("subscription_row_id")}) or {}
+            out["mandate"] = {"status": md.get("status"), "plan": md.get("plan"), "paid_count": md.get("paid_count", 0), "activated": int(md.get("paid_count", 0) or 0) >= 1,
+                              "subscription_id": AD.mask_id(md.get("razorpay_subscription_id")), "plan_id": AD.mask_id(md.get("razorpay_plan_id")),
+                              "first_payment_recorded_via": row.get("paid_via") if row.get("status") == "paid" else None,
+                              "webhook_received_for_first_payment": row.get("paid_via") == "webhook" if row.get("status") == "paid" else None}
+    if probe:
+        try:
+            res = _rzp("GET", "/v1/plans?count=1") or {}
+            out["probe"] = {"ok": True, "http": 200, "razorpay_reachable": True, "plans_visible": len(res.get("items") or [])}
+        except HTTPException as e:
+            out["probe"] = {"ok": False, "code": "keys_not_configured", "http": e.status_code}
+        except Exception as e:
+            c = AD.classify(e)
+            out["probe"] = {"ok": False, "code": c["code"], "outcome": c["outcome"], "razorpay_http": c["razorpay_http"], "razorpay_code": c["razorpay_code"],
+                            "razorpay_description": c["razorpay_description"], "exception": c["exception"]}
+        _alog("DIAG", outcome="probe", probe=out["probe"], mode=out["mode"])
+    return out
+
+
+def _note(**kw):
+    r = _REQ.get()
+    if r is not None:
+        r.update(kw)
+
+
+def _fail_subscribe(e, stage, plan, kid, cached):
+    """Why AutoPay could not start. The app / customer still gets the same generic 502 text; the structured detail goes to the log and,
+    for an authorised diagnostic caller, into the response's `diag` block. Safe by construction (AD.classify / AD.sanitize)."""
+    c = AD.classify(e)
+    cached_mode = (cached or {}).get("mode") or ("unrecorded" if cached else None)
+    cur = AD.mode(kid)
+    hint = None
+    if c["code"] == "razorpay_id_not_found" and cached:
+        hint = ("cached plan id was rejected by Razorpay; the cached plan was created in mode " + str(cached_mode) + ", current key mode is " + cur
+                + (" (MISMATCH)" if cached_mode in ("TEST", "LIVE") and cached_mode != cur else " (cannot prove a mismatch: the cache entry has no recorded mode)"))
+    st = "subscribe_" + stage
+    _note(stage=st, code=c["code"], outcome=c["outcome"], http=502, razorpay_http=c["razorpay_http"], razorpay_code=c["razorpay_code"],
+          razorpay_description=c["razorpay_description"], exception=c["exception"], plan_source="cached" if cached else "new",
+          plan_cache_mode=cached_mode, plan_id=AD.mask_id((cached or {}).get("razorpay_plan_id")), hint=hint)
+    _alog("SUBSCRIBE", outcome=c["outcome"], stage=st, code=c["code"], plan=plan, exc=c["exception"], http=502, razorpay_http=c["razorpay_http"],
+          rzp_code=c["razorpay_code"], rzp_description=c["razorpay_description"], mode=cur, plan_cached=bool(cached), plan_cache_mode=cached_mode,
+          plan_id=AD.mask_id((cached or {}).get("razorpay_plan_id")))
+
+
+def _diag_block(m, status, detail=None):
+    r = _REQ.get() or {}
+    r = dict(r)
+    kid, _ = _keys()
+    code = r.pop("code", None) or ("ok" if status < 400 else "http_%s" % status)
+    outcome = r.pop("outcome", None) or ("ok" if status < 400 else "failed")
+    stage = r.pop("stage", "request")
+    r.pop("asked", None)
+    corr = r.pop("corr", _CORR.get())
+    r.pop("http", None)
+    return AD.build_diag(corr=corr, stage=stage, code=code, http=status, description=detail if isinstance(detail, str) else "", key_id=kid,
+                         outcome=outcome, extra={k: v for k, v in r.items() if k in ("razorpay_http", "razorpay_code", "razorpay_description", "exception", "plan_source", "plan_cache_mode", "plan_id", "hint", "reason", "paid_via")})
+
+
+def _diagnosable(stage):
+    """Wraps an AutoPay endpoint. For callers who are authorised AND asked for diagnostics (X-Autopay-Diag: 1) every outcome carries a safe
+    `diag` block (stable code, failed stage, http, correlation id, Razorpay mode and Razorpay's public error). Everyone else gets exactly the
+    original response / error. No payment logic is in here."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def inner(*a, **kw):
+            m = kw.get("m")
+            r = _REQ.get() or {}
+            on = bool(r.get("asked")) and AD.authorised(m, _mid(m) if m else None)
+            if not on:
+                return fn(*a, **kw)
+            r.setdefault("stage", stage)
+            if r.get("stage") == "request":
+                r["stage"] = stage
+            try:
+                out = fn(*a, **kw)
+            except HTTPException as e:
+                body = {"detail": e.detail, "diag": _diag_block(m, e.status_code, e.detail if isinstance(e.detail, str) else (e.detail or {}).get("message", ""))}
+                return JSONResponse(status_code=e.status_code, content=body, headers={"X-Correlation-Id": body["diag"]["corr"]})
+            except Exception as e:
+                _alog("ERROR", stage=stage, exc=type(e).__name__, http=500)
+                _note(code="internal_error", outcome="unknown", exception=type(e).__name__)
+                body = {"detail": "Internal error", "diag": _diag_block(m, 500, "Unexpected server error (see backend log with this correlation id)")}
+                return JSONResponse(status_code=500, content=body, headers={"X-Correlation-Id": body["diag"]["corr"]})
+            if isinstance(out, JSONResponse):                       # e.g. the 202 "not decided yet" answers
+                try:
+                    body = json.loads(out.body)
+                except Exception:
+                    return out
+                if isinstance(body, dict):
+                    body["diag"] = _diag_block(m, out.status_code)
+                    return JSONResponse(status_code=out.status_code, content=body, headers={"X-Correlation-Id": body["diag"]["corr"]})
+                return out
+            if isinstance(out, dict):
+                out = dict(out)
+                out["diag"] = _diag_block(m, 200)
+            return out
+        return inner
+    return deco
 
 
 @merchant_router.post("/autopay/subscribe")
+@_diagnosable("subscribe")
 def autopay_subscribe(data: dict, m=Depends(get_merchant)):
     if not _india_inr(m):
         raise HTTPException(400, "AutoPay is available for India (INR) only.")
@@ -164,9 +292,16 @@ def autopay_subscribe(data: dict, m=Depends(get_merchant)):
             pass
 
     stage = "plan"
+    plan_key = f"{plan}:{q['paise']}"
+    cached = db.razorpay_plans.find_one({"key": plan_key})            # read-only: tells the diagnostics whether a cached plan id is about to be used
     try:
         plan_id = AP.get_or_create_plan(db, _rzp, plan, q["paise"])
+        if not (cached and cached.get("razorpay_plan_id")):           # just created by this request: remember which Razorpay mode made it (new record only)
+            db.razorpay_plans.update_one({"key": plan_key, "mode": {"$exists": False}}, {"$set": {"mode": AD.mode(kid)}})
+        _note(stage="subscribe_plan", plan_source="cached" if cached else "created", plan_id=AD.mask_id(plan_id),
+              plan_cache_mode=(cached or {}).get("mode") or ("unrecorded" if cached else AD.mode(kid)))
         stage = "subscription"
+        _note(stage="subscribe_subscription")
         _period, _interval, count = AP.PLAN_CYCLES[plan]
         rs = _rzp("POST", "/v1/subscriptions", {"plan_id": plan_id, "total_count": count, "quantity": 1, "customer_notify": 1,
                                                   "notes": {"offro_merchant_id": str(mid), "offro_store_id": store_id, "offro_plan": plan,
@@ -174,10 +309,12 @@ def autopay_subscribe(data: dict, m=Depends(get_merchant)):
     except HTTPException:
         raise
     except Exception as e:
-        _log_subscribe_failure(e, stage, plan, kid, db.razorpay_plans.find_one({"key": f"{plan}:{q['paise']}"}))
+        _fail_subscribe(e, stage, plan, kid, cached)
         raise HTTPException(502, "Could not start AutoPay right now. Please try again or use Pay Once.")
     rsid = rs.get("id")
     if not rsid:
+        _note(stage="subscribe_subscription", code="razorpay_no_subscription_id", outcome="unknown", razorpay_http=200)
+        _alog("SUBSCRIBE", outcome="unknown", stage="subscribe_subscription", code="razorpay_no_subscription_id", http=502)
         raise HTTPException(502, "Could not start AutoPay right now. Please try again or use Pay Once.")
 
     end_date = from_date + timedelta(days=AP.PLAN_DAYS[plan])
@@ -192,6 +329,8 @@ def autopay_subscribe(data: dict, m=Depends(get_merchant)):
           "subscription_row_id": row.inserted_id, "status": "created", "paid_count": 0, "cancel_requested": False, "notice": None,
           "created_at": datetime.utcnow(), "updated_at": datetime.utcnow()}
     md["_id"] = db.autopay_mandates.insert_one(md).inserted_id
+    _alog("SUBSCRIBE", outcome="ok", stage="subscribe_subscription", http=200, mode=AD.mode(kid), plan=plan, sub=AD.mask_id(rsid),
+          plan_id=AD.mask_id(plan_id), plan_cached=bool(cached))
     return _response(md, q, m, store, kid)
 
 
@@ -202,6 +341,7 @@ def _response(md, q, m, store, kid):
 
 
 @merchant_router.post("/autopay/verify")
+@_diagnosable("verify")
 def autopay_verify(data: dict, m=Depends(get_merchant)):
     """Checkout confirmation. The app sends the Razorpay payment id (and the signature when the plugin returns one). NOTHING the client
     sends decides the outcome: the subscription comes from OUR mandate for this merchant + store, and the payment is checked against
@@ -213,6 +353,7 @@ def autopay_verify(data: dict, m=Depends(get_merchant)):
            "pay_len": len(pid) if isinstance(pid, str) else None, "pay_type": type(pid).__name__}
 
     def log(outcome, reason, http, **more):
+        _note(code=reason, reason=reason, outcome=("ok" if http < 400 and http != 202 else "unknown" if http == 202 else "failed"), paid_via=more.get("paid_via") or more.get("applied"))
         _alog("VERIFY", outcome=outcome, reason=reason, http=http, **ctx, **more)
 
     pid_ok, store_ok = isinstance(pid, str) and bool(pid), isinstance(store_id, str) and bool(store_id)
@@ -295,6 +436,7 @@ def autopay_verify(data: dict, m=Depends(get_merchant)):
 
 
 @merchant_router.post("/autopay/cancel")
+@_diagnosable("cancel")
 def autopay_cancel(data: dict, m=Depends(get_merchant)):
     """Cancel the merchant's OWN AutoPay mandate for one store. Stops FUTURE automatic payments only: the captured payment, the invoice, the
     paid subscription period and the store's status are never touched. 'cancelled' is reported only after Razorpay's own record says so.
@@ -353,6 +495,7 @@ def autopay_cancel(data: dict, m=Depends(get_merchant)):
 
 
 @merchant_router.get("/autopay/status")
+@_diagnosable("status")
 def autopay_status(store_id: str, m=Depends(get_merchant)):
     mid = _mid(m)
     md = db.autopay_mandates.find_one({"store_id": store_id, "merchant_id": mid, "status": {"$ne": "abandoned"}}, sort=[("created_at", -1)])
@@ -364,6 +507,7 @@ def autopay_status(store_id: str, m=Depends(get_merchant)):
 
 @webhook_router.post("/webhooks/razorpay")
 async def razorpay_webhook(request: Request):
+    _CORR.set("wh-" + (request.headers.get("x-razorpay-event-id", "") or AD.new_corr())[-14:])
     raw = await request.body()
     secret = AP.webhook_secret()
     if not secret:

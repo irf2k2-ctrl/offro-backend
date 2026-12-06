@@ -1046,36 +1046,248 @@ def test_status_reports_the_invoice_number_once_the_first_payment_is_recorded(wo
     hook("subscription.charged", pid=P1)
     st = c.get(f"/merchant/autopay/status?store_id={sid}", headers=HA).json()["autopay"]
     assert st["invoice_no"].startswith("LS-") and st["activated"] is True and st["status"] == "active"
+# ── end-to-end diagnostics (diagnostic-only: nothing here changes payment behaviour) ─────────────────────────────────
+import requests as _rq
+import routers.autopay as RA
+import services.autopay_diag as AD
+
+DH = {"X-Autopay-Diag": "1"}
+SECRET_PHONE = "9990000001"
 
 
-def test_a_failed_subscribe_is_logged_with_razorpays_reason_and_no_secrets(world, capsys):
-    """Diagnostics only: the app still gets the same generic 502; the log says which stage / Razorpay error (plan id of another key mode)."""
+class RzpHttp(Exception):
+    """An HTTP error from Razorpay, shaped like requests' HTTPError."""
+    def __init__(self, code, description, rcode="BAD_REQUEST_ERROR"):
+        super().__init__(f"{code} Client Error: {description} for url: https://api.razorpay.com/v1/x")
+        body = {"error": {"code": rcode, "description": description}}
+        self.response = type("R", (), {"status_code": code, "json": staticmethod(lambda: body)})()
+
+
+def failing(monkeypatch, rz, path_end, exc):
+    orig = rz.__call__
+
+    def go(method, path, auth=None, json_data=None, timeout=8):
+        if path.endswith(path_end) and method == "POST":
+            raise exc
+        return orig(method, path, auth, json_data)
+    monkeypatch.setattr(MA, "_razorpay_request", go)
+
+
+def authorise(monkeypatch, mid="mA"):
+    monkeypatch.setenv("AUTOPAY_DIAG_MERCHANT_IDS", mid)
+
+
+def sub_diag(sid, h=None, corr=None):
+    hh = dict(HA, **DH, **({"X-Correlation-Id": corr} if corr else {})) if h is None else h
+    r = c.post("/merchant/autopay/subscribe", json={"store_id": sid, "plan": "1month", "from_date": "2026-12-10"}, headers=hh)
+    return r
+
+
+def test_plan_creation_failure_is_diagnosed_at_the_plan_stage(world, monkeypatch, capsys):
+    rz, _ = world
+    authorise(monkeypatch)
+    failing(monkeypatch, rz, "/v1/plans", RzpHttp(400, "Subscriptions is not enabled on this account"))
+    sid = store()
+    capsys.readouterr()
+    r = sub_diag(sid, corr="corr-plan-0001")
+    assert r.status_code == 502 and "Could not start AutoPay" in r.json()["detail"]                     # the customer-facing text is unchanged
+    d = r.json()["diag"]
+    assert d["stage"] == "subscribe_plan" and d["code"] == "razorpay_capability_denied" and d["outcome"] == "failed" and d["http"] == 502
+    assert d["corr"] == "corr-plan-0001" and r.headers["x-correlation-id"] == "corr-plan-0001" and d["mode"] == "TEST"
+    assert d["razorpay_http"] == 400 and "not enabled" in d["razorpay_description"] and d["plan_source"] == "new"
+    rows, _ = _lines(capsys, "SUBSCRIBE")
+    assert rows[0]["corr"] == "corr-plan-0001" and rows[0]["stage"] == "subscribe_plan" and rows[0]["mode"] == "TEST"
+    assert fake.autopay_mandates.count_documents({}) == 0 and fake.subscriptions.count_documents({}) == 0       # nothing was created
+
+
+def test_subscription_creation_failure_with_a_cached_plan_of_an_unrecorded_mode_is_reported_without_assuming_the_cause(world, monkeypatch):
+    rz, _ = world
+    authorise(monkeypatch)
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_OLDOLDOLD1234", "plan": "1month", "amount_paise": paise})
+    before = fake.razorpay_plans.find_one({"key": f"1month:{paise}"})
+    failing(monkeypatch, rz, "/v1/subscriptions", RzpHttp(400, "The id provided does not exist"))
+    d = sub_diag(store()).json()["diag"]
+    assert d["stage"] == "subscribe_subscription" and d["code"] == "razorpay_id_not_found" and d["plan_source"] == "cached"
+    assert d["plan_cache_mode"] == "unrecorded" and d["plan_id"] == "plan_...1234"
+    assert "cannot prove a mismatch" in d["hint"]                                                         # the cache is a SUSPECT, not a verdict
+    assert fake.razorpay_plans.find_one({"key": f"1month:{paise}"}) == before                             # the existing plan record is untouched
+
+
+def test_a_cached_plan_of_the_other_mode_is_called_out_as_a_proven_mismatch(world, monkeypatch):
+    rz, _ = world
+    authorise(monkeypatch)
+    monkeypatch.setattr(MA, "RAZORPAY_KEY_ID", "rzp_live_x")
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTTESTT9999", "plan": "1month", "mode": "TEST"})
+    failing(monkeypatch, rz, "/v1/subscriptions", RzpHttp(400, "The id provided does not exist"))
+    d = sub_diag(store()).json()["diag"]
+    assert d["mode"] == "LIVE" and d["plan_cache_mode"] == "TEST" and "MISMATCH" in d["hint"]
+
+
+def test_a_newly_created_plan_records_its_mode_and_a_cached_one_is_never_modified(world):
+    rz, _ = world
+    assert start(store()).status_code == 200
+    doc = fake.razorpay_plans.find_one({})
+    assert doc["mode"] == "TEST"
+    again = dict(doc)
+    assert start(store()).status_code == 200
+    assert fake.razorpay_plans.find_one({}) == again and fake.razorpay_plans.count_documents({}) == 1
+
+
+@pytest.mark.parametrize("exc,code,outcome", [
+    (_rq.exceptions.SSLError("certificate verify failed"), "tls_certificate_error", "failed"),
+    (_rq.exceptions.ConnectTimeout("t"), "connect_timeout", "failed"),
+    (_rq.exceptions.ReadTimeout("t"), "read_timeout", "unknown"),                       # may have reached Razorpay: UNKNOWN, never assumed
+    (_rq.exceptions.ConnectionError("reset by peer"), "network_unreachable", "unknown"),
+    (RzpHttp(401, "Authentication failed", "BAD_REQUEST_ERROR"), "razorpay_auth_failed", "failed"),
+    (RzpHttp(503, "Service unavailable", "SERVER_ERROR"), "razorpay_server_error", "unknown"),
+    (RzpHttp(429, "Too many requests"), "razorpay_rate_limited", "failed"),
+    (RuntimeError("boom"), "unexpected_error", "unknown"),
+])
+def test_network_certificate_and_razorpay_errors_are_classified_safely(world, monkeypatch, exc, code, outcome):
+    rz, _ = world
+    authorise(monkeypatch)
+    failing(monkeypatch, rz, "/v1/plans", exc)
+    d = sub_diag(store()).json()["diag"]
+    assert d["code"] == code and d["outcome"] == outcome and d["stage"] == "subscribe_plan"
+
+
+def test_a_missing_subscription_id_from_razorpay_is_unknown_not_success(world, monkeypatch):
+    rz, _ = world
+    authorise(monkeypatch)
+    orig = rz.__call__
+    monkeypatch.setattr(MA, "_razorpay_request", lambda method, path, auth=None, json_data=None, timeout=8:
+                        type("R", (), {"json": staticmethod(lambda: {})})() if path == "/v1/subscriptions" else orig(method, path, auth, json_data))
+    r = sub_diag(store())
+    assert r.status_code == 502 and r.json()["diag"]["code"] == "razorpay_no_subscription_id" and r.json()["diag"]["outcome"] == "unknown"
+    assert fake.autopay_mandates.count_documents({}) == 0
+
+
+def test_test_and_live_are_identified_from_the_key_prefix_only(world, monkeypatch):
+    authorise(monkeypatch)
+    for kid, mode in (("rzp_test_abc", "TEST"), ("rzp_live_abc", "LIVE"), ("weird", "UNKNOWN")):
+        monkeypatch.setattr(MA, "RAZORPAY_KEY_ID", kid)
+        r = c.get("/merchant/autopay/eligibility", headers=HA).json()
+        assert r["diag"]["mode"] == mode
+        assert "abc" not in json.dumps(r)                                                  # the key is never sent
+
+
+def test_diag_blocks_exist_only_for_authorised_callers_who_ask(world, monkeypatch):
     rz, _ = world
     sid = store()
-    import services.autopay as _AP
-    paise = _AP.quote(fake, "1month")["paise"]
-    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month", "amount_paise": paise})
+    failing(monkeypatch, rz, "/v1/plans", RzpHttp(400, "nope"))
+    assert "diag" not in sub_diag(sid).json()                                               # nobody authorised: exactly the old response
+    authorise(monkeypatch)
+    assert "diag" not in sub_diag(sid, h=HA).json()                                         # authorised but did not ask
+    assert "diag" in sub_diag(sid).json()
+    assert "diag" not in sub_diag(sid, h=dict(HB, **DH)).json()                             # asked, but another account is not on the list
+    assert "diag" not in c.get("/merchant/autopay/eligibility", headers=HB).json()
+    assert c.get("/merchant/autopay/diagnostic", headers=HB).status_code == 404
 
-    class E(Exception):
-        class response:
-            status_code = 400
-            @staticmethod
-            def json():
-                return {"error": {"code": "BAD_REQUEST_ERROR", "description": "The id provided does not exist"}}
-    orig = rz.__call__
-    def boom(method, path, body=None):
-        if path == "/v1/subscriptions":
-            raise E("x")
-        return orig(method, path, body)
-    import routers.autopay as RA
-    RA._rzp, saved = boom, RA._rzp
-    try:
-        capsys.readouterr()
-        r = c.post("/merchant/autopay/subscribe", json={"store_id": sid, "plan": "1month", "from_date": "2026-12-06"}, headers=HA)
-    finally:
-        RA._rzp = saved
-    assert r.status_code == 502 and "Could not start AutoPay" in r.json()["detail"]
-    rows, raw = _lines(capsys, "SUBSCRIBE")
-    assert rows[0]["stage"] == "subscription" and rows[0]["http"] == 400 and rows[0]["plan_cached"] is True
-    assert rows[0]["rzp_description"] == "The id provided does not exist" and rows[0]["key_mode"] in ("live", "test", "unknown")
-    assert "rzp_" not in raw.replace("rzp_code", "").replace("rzp_description", "")
+
+def test_a_phone_allow_list_also_authorises_and_all_flag_is_off_by_default(world, monkeypatch):
+    assert AD.authorised({"phone": "+91 99900 00001"}, "x") is False
+    monkeypatch.setenv("AUTOPAY_DIAG_PHONES", "9990000001")
+    assert AD.authorised({"phone": "+919990000001"}, "x") is True
+    assert AD.authorised({"phone": "9990000002"}, "x") is False
+
+
+def test_the_correlation_id_is_echoed_logged_and_never_trusted_blindly(world, monkeypatch, capsys):
+    authorise(monkeypatch)
+    sid = store()
+    capsys.readouterr()
+    r = sub_diag(sid, corr="my-corr-id-123456")
+    assert r.status_code == 200 and r.json()["diag"]["corr"] == "my-corr-id-123456"
+    v = c.post("/merchant/autopay/verify", json={"store_id": sid, "razorpay_payment_id": P1}, headers=dict(HA, **DH, **{"X-Correlation-Id": "my-corr-id-123456"}))
+    assert v.json()["diag"]["corr"] == "my-corr-id-123456"
+    rows = [json.loads(ln.split("] ", 1)[1]) for ln in capsys.readouterr().out.splitlines() if ln.startswith("[AUTOPAY_")]
+    assert rows and all(r_["corr"] == "my-corr-id-123456" for r_ in rows)
+    bad = c.post("/merchant/autopay/subscribe", json={}, headers=dict(HA, **DH, **{"X-Correlation-Id": "x y<script>"}))
+    assert bad.json()["diag"]["corr"].startswith("ap-") and bad.json()["diag"]["code"] == "http_400"
+
+
+def test_verify_diagnostics_missing_payment_id_and_no_mandate_and_rejection(world, monkeypatch):
+    rz, _ = world
+    authorise(monkeypatch)
+    sid = store()
+    none = c.post("/merchant/autopay/verify", json={"store_id": sid, "razorpay_payment_id": P1}, headers=dict(HA, **DH))
+    assert none.status_code == 404 and none.json()["diag"]["code"] == "no_live_mandate_for_store" and none.json()["diag"]["stage"] == "verify"
+    start(sid)
+    miss = c.post("/merchant/autopay/verify", json={"store_id": sid}, headers=dict(HA, **DH))
+    assert miss.status_code == 202 and miss.json()["diag"]["code"] == "payment_id_absent_not_recorded_yet" and miss.json()["diag"]["outcome"] == "unknown"
+    rz.charge("sub_1", P1)
+    bad = c.post("/merchant/autopay/verify", json={"store_id": sid, "razorpay_payment_id": "pay_NOTMINE000001"}, headers=dict(HA, **DH))
+    assert bad.status_code in (400, 404, 409) and bad.json()["diag"]["code"] and bad.json()["diag"]["outcome"] == "failed"
+    assert paid_rows() == 0                                                                    # nothing activated by a failed verification
+
+
+def test_verification_first_and_webhook_first_are_both_visible_in_the_diag(world, monkeypatch):
+    rz, _ = world
+    authorise(monkeypatch)
+    s1 = store()
+    start(s1)
+    rz.charge("sub_1", P1)
+    v = c.post("/merchant/autopay/verify", json={"store_id": s1, "razorpay_payment_id": P1}, headers=dict(HA, **DH)).json()
+    assert v["confirmed"] is True and v["diag"]["outcome"] == "ok" and v["diag"]["paid_via"] in ("verify", "reconcile", "activated", "renewed")
+    s2 = store()
+    rz2_sub = start(s2).json()["razorpay_subscription_id"]
+    assert hook("subscription.charged", rsid=rz2_sub, pid=P2).json()["outcome"] == "activated"
+    w = c.post("/merchant/autopay/verify", json={"store_id": s2}, headers=dict(HA, **DH)).json()
+    assert w["confirmed"] is True and w["diag"]["paid_via"] == "webhook" and w["diag"]["code"] == "payment_id_absent_recorded_by_server"
+
+
+def test_the_diagnostic_endpoint_is_read_only_and_masks_ids(world, monkeypatch):
+    rz, _ = world
+    authorise(monkeypatch)
+    sid = store()
+    start(sid)
+    snap = (fake.subscriptions.count_documents({}), fake.autopay_mandates.count_documents({}), fake.invoices.count_documents({}), list(fake.razorpay_plans.find({})))
+    calls = len(rz.calls)
+    d = c.get(f"/merchant/autopay/diagnostic?store_id={sid}&probe=1", headers=HA).json()
+    assert d["mode"] == "TEST" and d["eligibility"]["available"] is True and d["webhook_secret_configured"] is True
+    assert d["mandate"]["status"] == "created" and d["mandate"]["subscription_id"] == "sub_...ub_1" or d["mandate"]["subscription_id"].startswith("sub_")
+    assert d["plan_cache_by_mode"]["TEST"] == 1 and d["probe"]["ok"] is True
+    assert all(m_ == "GET" for m_, _p, _b in rz.calls[calls:])                                  # the probe is one read-only GET
+    assert (fake.subscriptions.count_documents({}), fake.autopay_mandates.count_documents({}), fake.invoices.count_documents({}), list(fake.razorpay_plans.find({}))) == snap
+    raw = json.dumps(d)
+    assert KEY_SECRET not in raw and WH_SECRET not in raw and SECRET_PHONE not in raw and "rzp_test_x" not in raw
+
+
+def test_the_probe_reports_credential_and_certificate_problems(world, monkeypatch):
+    rz, _ = world
+    authorise(monkeypatch)
+    for exc, code in ((RzpHttp(401, "Authentication failed"), "razorpay_auth_failed"), (_rq.exceptions.SSLError("bad cert"), "tls_certificate_error")):
+        def boom(method, path, auth=None, json_data=None, timeout=8, _e=exc):
+            raise _e
+        monkeypatch.setattr(MA, "_razorpay_request", boom)
+        assert c.get("/merchant/autopay/diagnostic?probe=1", headers=HA).json()["probe"]["code"] == code
+
+
+def test_sanitiser_removes_keys_signatures_phones_emails_and_full_ids():
+    dirty = ("key rzp_live_AbCdEf123456 sig " + "ab12" * 16 + " phone +91 98765 43210 mail a.b@c.com pay_ABCDEFGH123456 sub_XYZXYZXYZ98765 "
+             "Authorization: Bearer abcdef123456789 " + "x" * 400)
+    out = AD.sanitize(dirty)
+    for bad in ("rzp_live_AbCdEf", "ab12ab12", "98765 43210", "a.b@c.com", "ABCDEFGH123456", "XYZXYZXYZ", "abcdef123456789"):
+        assert bad not in out
+    assert len(out) <= 200 and "pay_...3456" in out
+
+
+def test_no_secret_or_personal_data_reaches_logs_or_diag_responses(world, monkeypatch, capsys):
+    rz, _ = world
+    authorise(monkeypatch)
+    failing(monkeypatch, rz, "/v1/subscriptions", RzpHttp(400, f"bad request for 9990000001 key rzp_test_x {KEY_SECRET} pay_AAAAAAAAAA01"))
+    sid = store()
+    capsys.readouterr()
+    r = sub_diag(sid)
+    c.post("/merchant/autopay/verify", json={"store_id": sid, "razorpay_payment_id": P1, "razorpay_signature": "f" * 64}, headers=dict(HA, **DH))
+    c.get(f"/merchant/autopay/diagnostic?store_id={sid}&probe=1", headers=HA)
+    blob = capsys.readouterr().out + r.text
+    for bad in (KEY_SECRET, WH_SECRET, SECRET_PHONE, "rzp_test_x", "f" * 64, P1, "tokA"):
+        assert bad not in blob, bad
+
+
+def test_pay_once_and_other_modules_know_nothing_about_the_diagnostics():
+    for f in ("routers/merchant_app.py", "server.py"):
+        src = open(f, encoding="utf-8").read()
+        assert "autopay_diag" not in src and "X-Autopay-Diag" not in src and "_diagnosable" not in src, f
