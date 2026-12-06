@@ -13,6 +13,14 @@ Money flow
   4. every later `subscription.charged` webhook adds a PAID renewal row + invoice and moves the store's subscription_end forward
      (store status untouched). A failed / pending / halted / cancelled event never extends anything and notifies the merchant.
 Idempotency: webhook event id (razorpay_webhook_events) AND the Razorpay payment id (one subscriptions row / one invoice per payment).
+
+CHECKOUT CONFIRMATION (verify_with_razorpay): the Flutter plugin (razorpay_flutter) documents its signature only for Orders, so the client signature is
+SUPPORTING evidence only and a missing one never fails verification. Nothing is activated on a client-supplied payment id / signature. The server
+(1) takes the subscription from ITS OWN mandate record (never from the client), (2) fetches the subscription, the payment and the subscription's
+invoices from Razorpay and requires: subscription authenticated/active on OUR plan with OUR merchant/store notes; payment captured, our exact amount, INR;
+and a PAID invoice of THAT subscription whose payment_id is this payment. A payment of another subscription / merchant / a Pay Once order fails (3).
+
+SCOPE: Store subscriptions only (KIND). Banners, products, bookings, daily services and customer meal plans never reach this module.
 """
 import base64
 import hashlib
@@ -34,6 +42,7 @@ PLAN_CYCLES = {
     "12months": ("yearly", 1, 10),
 }
 PLAN_DAYS = {"1month": 30, "3months": 90, "6months": 180, "12months": 365}   # same as routers/merchant_app.plan_days
+KIND = "store_subscription"            # the ONLY thing AutoPay may pay for
 MAX_UPI_AUTOPAY_PAISE = 1_500_000      # UPI AutoPay debits above INR 15,000 need extra authentication on every debit
 LIVE_STATES = ("authenticated", "active", "pending")      # a mandate in one of these blocks a second AutoPay for the same store
 
@@ -101,6 +110,108 @@ def get_or_create_plan(db, rzp, plan: str, paise: int) -> str:
     db.razorpay_plans.update_one({"key": key}, {"$setOnInsert": {"key": key, "razorpay_plan_id": pid, "plan": plan, "amount_paise": paise,
                                                                  "created_at": datetime.utcnow()}}, upsert=True)
     return (db.razorpay_plans.find_one({"key": key}) or {}).get("razorpay_plan_id") or pid
+
+
+
+# ── independent verification against Razorpay's own records ─────────────────
+_PAY_RE = re.compile(r"^pay_[A-Za-z0-9]{8,30}$")
+_VERIFY_MAX, _VERIFY_WINDOW = 20, timedelta(minutes=10)
+
+
+def _http_status(e) -> Optional[int]:
+    return getattr(getattr(e, "response", None), "status_code", None)
+
+
+def _is_dup(e) -> bool:
+    return type(e).__name__ == "DuplicateKeyError"
+
+
+def rate_ok(db, mandate) -> bool:
+    """At most 20 verification attempts per mandate per 10 minutes (each one costs Razorpay API calls made with OUR key)."""
+    now = datetime.utcnow()
+    db.autopay_mandates.update_one({"_id": mandate["_id"], "$or": [{"verify_window": {"$exists": False}},
+                                                                    {"verify_window": {"$lt": now - _VERIFY_WINDOW}}]},
+                                   {"$set": {"verify_window": now, "verify_attempts": 0}})
+    db.autopay_mandates.update_one({"_id": mandate["_id"]}, {"$inc": {"verify_attempts": 1}})
+    cur = db.autopay_mandates.find_one({"_id": mandate["_id"]}) or {}
+    return int(cur.get("verify_attempts", 0)) <= _VERIFY_MAX
+
+
+def _invoice_ok(inv: dict, sid: str, pid: str, paise: int) -> bool:
+    paid = inv.get("amount_paid")
+    return (str(inv.get("status")) == "paid" and inv.get("payment_id") == pid
+            and (inv.get("subscription_id") in (None, sid))
+            and int(paid if paid is not None else inv.get("amount") or -1) == int(paise)
+            and str(inv.get("currency") or "INR").upper() == "INR")
+
+
+def verify_with_razorpay(rzp, mandate: dict, payment_id: str) -> dict:
+    """Decide from Razorpay's own records whether [payment_id] is the captured first payment of THIS mandate's subscription.
+    -> {"state": "confirmed"|"pending"|"rejected", "reason": str, "invoice_id": str|None, "amount": int|None}
+    pending = cannot be decided yet (Razorpay unreachable / still processing): nothing is activated, the webhook or a later call completes it."""
+    def out(state, reason, invoice_id=None, amount=None):
+        return {"state": state, "reason": reason, "invoice_id": invoice_id, "amount": amount}
+    if not isinstance(payment_id, str) or not _PAY_RE.match(payment_id):
+        return out("rejected", "bad_payment_id")
+    sid, paise = mandate["razorpay_subscription_id"], int(mandate["amount_paise"])
+    try:
+        sub = rzp("GET", f"/v1/subscriptions/{sid}") or {}
+    except Exception as e:
+        return out("rejected" if _http_status(e) in (400, 404) else "pending", "subscription_fetch")
+    if sub.get("id") not in (None, sid):
+        return out("rejected", "subscription_id_mismatch")
+    st = str(sub.get("status"))
+    if st in ("halted", "cancelled", "completed", "expired", "paused"):
+        return out("rejected", "subscription_" + st)
+    if st not in ("authenticated", "active"):
+        return out("pending", "subscription_" + (st or "unknown"))
+    if sub.get("plan_id") != mandate.get("razorpay_plan_id"):
+        return out("rejected", "plan_mismatch")
+    notes = sub.get("notes") or {}
+    if (str(notes.get("offro_merchant_id")) != str(mandate["merchant_id"]) or str(notes.get("offro_store_id")) != str(mandate["store_id"])
+            or notes.get("offro_kind") not in (None, KIND)):
+        return out("rejected", "notes_mismatch")
+    try:
+        pay = rzp("GET", f"/v1/payments/{payment_id}") or {}
+    except Exception as e:
+        return out("rejected" if _http_status(e) in (400, 404) else "pending", "payment_fetch")
+    if pay.get("id") not in (None, payment_id):
+        return out("rejected", "payment_id_mismatch")
+    ps = str(pay.get("status"))
+    if ps in ("failed", "refunded"):
+        return out("rejected", "payment_" + ps)
+    if ps != "captured":
+        return out("pending", "payment_" + (ps or "unknown"))
+    if pay.get("error_code"):
+        return out("rejected", "payment_error")
+    if int(pay.get("amount") or -1) != paise:
+        return out("rejected", "amount_mismatch")
+    if str(pay.get("currency") or "").upper() != "INR":
+        return out("rejected", "currency_mismatch")
+    # Payment <-> subscription binding, route 1: the subscription's own invoices (GET /v1/invoices?subscription_id=).
+    try:
+        lst = rzp("GET", f"/v1/invoices?subscription_id={sid}&count=100") or {}
+        items = lst.get("items") or []
+    except Exception as e:
+        if _http_status(e) not in (400, 404):
+            return out("pending", "invoices_fetch")
+        items = []
+    for inv in items:
+        if inv.get("payment_id") == payment_id:
+            return (out("confirmed", "ok", inv.get("id"), paise) if _invoice_ok(inv, sid, payment_id, paise)
+                    else out("rejected", "invoice_not_paid_or_amount"))
+    # route 2: the payment's own invoice_id, fetched from Razorpay, must belong to THIS subscription.
+    inv_id = pay.get("invoice_id")
+    if inv_id:
+        try:
+            inv = rzp("GET", f"/v1/invoices/{inv_id}") or {}
+        except Exception as e:
+            return out("rejected" if _http_status(e) in (400, 404) else "pending", "invoice_fetch")
+        if inv.get("subscription_id") == sid and _invoice_ok({**inv, "subscription_id": sid}, sid, payment_id, paise):
+            return out("confirmed", "ok", inv_id, paise)
+        return out("rejected", "payment_not_on_subscription")
+    # No invoice links this payment to the subscription. If the subscription already has invoices, this payment is not one of them.
+    return out("rejected" if items else "pending", "payment_not_on_subscription" if items else "no_invoice_yet")
 
 
 # ── notifications (best effort, never raise) ────────────────────────────────
@@ -175,7 +286,7 @@ def notify(db, mandate: dict, kind: str, push=None) -> None:
 
 
 # ── charges ──────────────────────────────────────────────────────────────────
-def _activate_first(db, mandate, row, payment_id, log_tx):
+def _activate_first(db, mandate, row, payment_id, log_tx, rzp_invoice_id=None):
     """First paid cycle: SAME business rule as Pay Once - the store goes to 'waiting_approval' for the admin."""
     store_oid = ObjectId(str(mandate["store_id"]))
     store = db.stores.find_one({"_id": store_oid}) or {}
@@ -184,29 +295,35 @@ def _activate_first(db, mandate, row, payment_id, log_tx):
                                                        "razorpay_payment_id": payment_id}})
     invoice_no = f"LS-{datetime.utcnow().strftime('%Y%m%d')}-{str(row['_id'])[-6:].upper()}"
     db.subscriptions.update_one({"_id": row["_id"]}, {"$set": {"invoice_no": invoice_no}})
-    _invoice(db, row, mandate, payment_id, invoice_no, store.get("store_name", ""), row["from_date"], row["end_date"])
+    _invoice(db, row, mandate, payment_id, invoice_no, store.get("store_name", ""), row["from_date"], row["end_date"], rzp_invoice_id)
     log_tx(mandate["merchant_id"], "subscription", f"Subscribed '{store.get('store_name','')}' - {row['plan']} (AutoPay)", amount=row["total"],
            meta={"store_id": mandate["store_id"], "plan": row["plan"], "invoice": invoice_no, "autopay": True})
     return invoice_no
 
 
-def _invoice(db, row, mandate, payment_id, invoice_no, store_name, from_date, end_date):
+def _invoice(db, row, mandate, payment_id, invoice_no, store_name, from_date, end_date, rzp_invoice_id=None):
     if db.invoices.find_one({"razorpay_payment_id": payment_id}):
         return
     acct = db.accounts.find_one({"merchant_id": str(mandate["merchant_id"])}) or {}
-    db.invoices.insert_one({
+    try:
+      db.invoices.insert_one({
         "invoice_no": invoice_no, "merchant_id": mandate["merchant_id"], "merchant_name": acct.get("name"), "merchant_phone": acct.get("phone"),
         "store_id": mandate["store_id"], "store_name": store_name, "plan": row["plan"], "base_price": row["price"],
         "original_amount": row["price"], "discount_code": "", "discount_type": None, "discount_scope": None, "discount_value": 0,
         "discount_amount": 0, "final_amount": row["price"], "gst": row["gst"], "total": row["total"], "from_date": from_date, "end_date": end_date,
-        "razorpay_payment_id": payment_id, "pay_mode": "autopay", "created_at": datetime.utcnow(),
+        "razorpay_payment_id": payment_id, "razorpay_invoice_id": rzp_invoice_id, "pay_mode": "autopay", "created_at": datetime.utcnow(),
         "currency_code": "INR", "currency_symbol": "₹", "tax_label": "GST"})
+    except Exception as e:
+        if not _is_dup(e):          # the partial unique index (AutoPay invoices) refused a second invoice for the same payment: fine
+            raise
 
 
-def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, source: str) -> str:
+def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, source: str, rzp_invoice_id=None) -> str:
     """Record ONE successful Razorpay charge exactly once. -> 'activated' | 'renewed' | 'duplicate' | 'amount_mismatch'."""
     if not payment_id:
         return "ignored"
+    if mandate.get("kind", KIND) != KIND:
+        return "ignored"                                       # AutoPay is for Store subscriptions only
     if db.subscriptions.find_one({"razorpay_payment_id": payment_id}):
         return "duplicate"
     if amount_paise is not None and int(amount_paise) != int(mandate["amount_paise"]):
@@ -215,13 +332,18 @@ def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, 
     row = db.subscriptions.find_one({"_id": mandate["subscription_row_id"]})
     result = None
     if row and row.get("status") == "pending":
-        claimed = db.subscriptions.update_one({"_id": row["_id"], "status": "pending"},
-                                              {"$set": {"status": "paid", "razorpay_payment_id": payment_id, "paid_at": datetime.utcnow(),
-                                                        "paid_via": source}})
+        try:
+            claimed = db.subscriptions.update_one({"_id": row["_id"], "status": "pending"},
+                                                  {"$set": {"status": "paid", "razorpay_payment_id": payment_id, "paid_at": datetime.utcnow(),
+                                                            "paid_via": source, "razorpay_invoice_id": rzp_invoice_id}})
+        except Exception as e:
+            if _is_dup(e):
+                return "duplicate"
+            raise
         if claimed.modified_count != 1:
             return "duplicate"
         result = "activated"
-        _activate_first(db, mandate, {**row, "status": "paid"}, payment_id, log_tx)
+        _activate_first(db, mandate, {**row, "status": "paid"}, payment_id, log_tx, rzp_invoice_id)
     else:
         store_oid = ObjectId(str(mandate["store_id"]))
         store = db.stores.find_one({"_id": store_oid}) or {}
@@ -234,16 +356,21 @@ def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, 
                "end_date": end, "price": mandate["price"], "gst": mandate["gst"], "gst_percent": mandate["gst_percent"],
                "total": mandate["total"], "final_amount": mandate["price"], "original_amount": mandate["price"], "discount_code": "",
                "discount_amount": 0, "status": "paid", "pay_mode": "autopay", "renewal": True, "razorpay_order_id": None,
-               "razorpay_subscription_id": mandate["razorpay_subscription_id"], "razorpay_payment_id": payment_id,
+               "razorpay_subscription_id": mandate["razorpay_subscription_id"], "razorpay_payment_id": payment_id, "razorpay_invoice_id": rzp_invoice_id,
                "paid_at": datetime.utcnow(), "paid_via": source, "created_at": datetime.utcnow(),
                "currency_code": "INR", "currency_symbol": "₹", "tax_label": "GST"}
-        up = db.subscriptions.update_one({"razorpay_payment_id": payment_id}, {"$setOnInsert": doc}, upsert=True)
+        try:
+            up = db.subscriptions.update_one({"razorpay_payment_id": payment_id}, {"$setOnInsert": doc}, upsert=True)
+        except Exception as e:
+            if _is_dup(e):
+                return "duplicate"
+            raise
         if up.upserted_id is None:
             return "duplicate"
         new = db.subscriptions.find_one({"_id": up.upserted_id})
         invoice_no = f"LS-{datetime.utcnow().strftime('%Y%m%d')}-{str(new['_id'])[-6:].upper()}"
         db.subscriptions.update_one({"_id": new["_id"]}, {"$set": {"invoice_no": invoice_no}})
-        _invoice(db, new, mandate, payment_id, invoice_no, store.get("store_name", ""), start, end)
+        _invoice(db, new, mandate, payment_id, invoice_no, store.get("store_name", ""), start, end, rzp_invoice_id)
         cur = _ss.parse_dt(store.get("subscription_end"))
         if cur is None or end > cur:        # only the end date / plan move forward; the store's status is NOT changed by a renewal
             db.stores.update_one({"_id": store_oid}, {"$set": {"subscription_end": end, "subscription_plan": mandate["plan"]}})
@@ -299,6 +426,8 @@ def handle_event(db, payload: dict, log_tx, push=None) -> str:
     mandate = db.autopay_mandates.find_one({"razorpay_subscription_id": sid})
     if not mandate:
         return "unknown_subscription"
+    if mandate.get("kind", KIND) != KIND:
+        return "ignored"
     if event == "subscription.authenticated":
         _set_status(db, mandate, "authenticated")
         return "authenticated"
@@ -311,7 +440,11 @@ def handle_event(db, payload: dict, log_tx, push=None) -> str:
             return "payment_not_captured"
         if str(pay.get("currency") or "INR").upper() != "INR":
             return "currency_mismatch"
-        out = apply_charge(db, mandate, pay.get("id"), pay.get("amount"), log_tx, "webhook")
+        inv = ((pl.get("invoice") or {}).get("entity")) or {}
+        if inv and (inv.get("payment_id") not in (None, pay.get("id")) or inv.get("subscription_id") not in (None, sid)
+                    or str(inv.get("status") or "paid") != "paid"):
+            return "invoice_mismatch"                          # the signed payload itself is inconsistent: apply nothing
+        out = apply_charge(db, mandate, pay.get("id"), pay.get("amount"), log_tx, "webhook", inv.get("id") or pay.get("invoice_id"))
         if out in ("activated", "renewed"):
             db.autopay_mandates.update_one({"_id": mandate["_id"]}, {"$set": {"next_charge_at": sub.get("charge_at")}})
         return out
@@ -333,3 +466,88 @@ def handle_event(db, payload: dict, log_tx, push=None) -> str:
         notify(db, mandate, "completed", push)
         return "completed"
     return "ignored"
+
+
+# ── status reconcile (recovers a missed webhook; read-only towards Razorpay) ──
+def reconcile(db, rzp, mandate: dict, log_tx) -> None:
+    """Sync one unfinished mandate with Razorpay. Never raises. At most once every 15 s per mandate."""
+    try:
+        if mandate.get("status") not in ("created", "authenticated"):
+            return
+        now = datetime.utcnow()
+        last = mandate.get("last_sync_at")
+        if last and (now - last) < timedelta(seconds=15):
+            return
+        db.autopay_mandates.update_one({"_id": mandate["_id"]}, {"$set": {"last_sync_at": now}})
+        sub = rzp("GET", f"/v1/subscriptions/{mandate['razorpay_subscription_id']}") or {}
+        if str(sub.get("status")) not in ("authenticated", "active"):
+            return
+        row = db.subscriptions.find_one({"_id": mandate["subscription_row_id"]}) or {}
+        if row.get("status") == "pending":
+            lst = rzp("GET", f"/v1/invoices?subscription_id={mandate['razorpay_subscription_id']}&count=100") or {}
+            for inv in lst.get("items") or []:
+                pid = inv.get("payment_id")
+                if pid and str(inv.get("status")) == "paid":
+                    v = verify_with_razorpay(rzp, mandate, pid)
+                    if v["state"] == "confirmed":
+                        apply_charge(db, mandate, pid, v["amount"], log_tx, "reconcile", v["invoice_id"])
+                        break
+        fresh = db.autopay_mandates.find_one({"_id": mandate["_id"]}) or mandate
+        _set_status(db, fresh, "active" if str(sub.get("status")) == "active" else "authenticated")
+    except Exception as e:
+        print(f"[AUTOPAY] reconcile skipped: {type(e).__name__}")
+
+
+# ── indexes (AutoPay rows only; created only when the existing data has no conflict) ──
+_PARTIAL = {"pay_mode": "autopay", "razorpay_payment_id": {"$type": "string"}}
+
+
+def autopay_duplicate_payment_ids(db, collection: str) -> list:
+    """READ-ONLY: AutoPay payment ids that appear more than once in [collection]. Checked before the unique index is created."""
+    pipe = [{"$match": _PARTIAL}, {"$group": {"_id": "$razorpay_payment_id", "n": {"$sum": 1}}}, {"$match": {"n": {"$gt": 1}}}]
+    return [{"payment_id": str(r["_id"]), "count": r["n"]} for r in db[collection].aggregate(pipe)]
+
+
+def ensure_autopay_indexes(db) -> dict:
+    """Partial UNIQUE index on razorpay_payment_id for AutoPay rows of `subscriptions` and `invoices`. Pay Once rows are outside the filter.
+    If duplicate AutoPay payment ids already exist the index is NOT created and NOTHING is changed or deleted: the conflict is reported."""
+    result = {}
+    for col, name in (("subscriptions", "autopay_subs_payment_unique"), ("invoices", "autopay_invoices_payment_unique")):
+        try:
+            dups = autopay_duplicate_payment_ids(db, col)
+            if dups:
+                print(f"[AUTOPAY] index {name} NOT created: {len(dups)} duplicate AutoPay payment id(s) in {col}; no record was changed")
+                result[col] = {"created": False, "duplicates": dups}
+                continue
+            db[col].create_index("razorpay_payment_id", name=name, unique=True, background=True, partialFilterExpression=_PARTIAL)
+            result[col] = {"created": True, "duplicates": []}
+        except Exception as e:
+            print(f"[AUTOPAY] index {name} not created: {type(e).__name__}")
+            result[col] = {"created": False, "error": type(e).__name__}
+    return result
+
+
+# ── cancellation, verified against Razorpay's own record ─────────────────────
+def cancel_at_razorpay(rzp, sid: str):
+    """Cancel the Razorpay subscription (mandate) NOW (cancel_at_cycle_end=0) and VERIFY the result against Razorpay.
+    -> ("cancelled"|"pending"|"completed", paid_count). Raises RuntimeError when Razorpay's record cannot be confirmed or still shows it live.
+    An error from the cancel call (e.g. 'already cancelled') is not trusted by itself: the subscription is fetched and its status decides."""
+    err = None
+    try:
+        res = rzp("POST", f"/v1/subscriptions/{sid}/cancel", {"cancel_at_cycle_end": 0}) or {}
+        if str(res.get("status")) == "cancelled":
+            return "cancelled", res.get("paid_count")
+    except Exception as e:
+        err = e
+    try:
+        sub = rzp("GET", f"/v1/subscriptions/{sid}") or {}
+    except Exception:
+        raise RuntimeError("cancel_unverified")
+    st = str(sub.get("status"))
+    if st in ("cancelled", "expired"):
+        return "cancelled", sub.get("paid_count")
+    if st == "completed":
+        return "completed", sub.get("paid_count")
+    if err is None:
+        return "pending", sub.get("paid_count")          # accepted but Razorpay does not show 'cancelled' yet: never reported as cancelled
+    raise RuntimeError("cancel_failed")

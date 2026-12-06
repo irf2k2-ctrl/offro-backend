@@ -486,6 +486,9 @@ def _ensure_indexes():
         db.razorpay_webhook_events.create_index("event_id", name="rzp_events_event_id_unique", unique=True, background=True)
         db.razorpay_plans.create_index("key", name="rzp_plans_key_unique", unique=True, background=True)
         db.autopay_mandates.create_index("razorpay_subscription_id", name="autopay_sub_id_unique", unique=True, background=True)
+        # AutoPay-only partial UNIQUE indexes on subscriptions / invoices payment ids (skipped, reported and nothing changed if duplicates exist)
+        from services.autopay import ensure_autopay_indexes
+        ensure_autopay_indexes(db)
         # Accounts — unified collection indexes
         db.accounts.create_index("phone",       unique=True, background=True, sparse=True)
         db.accounts.create_index("token",       background=True, sparse=True)
