@@ -6,6 +6,7 @@ from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
 from routers import admin, users, public, merchant_app, popup_campaigns, webhook, wa_chat, wa_template_test, wa_campaigns, dashboard_auth, maps, places, smart_link
+from routers import autopay
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
 from routers import admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
@@ -42,6 +43,8 @@ app.include_router(collaborations.merchant_router)    # /merchant/collab/...
 app.include_router(collaborations.influencer_router)  # /influencer/opportunities/...
 app.include_router(popup_campaigns.router)
 app.include_router(webhook.router)          # WhatsApp Cloud API webhook — no prefix
+app.include_router(autopay.merchant_router)  # /merchant/autopay/* (Razorpay UPI AutoPay, India)
+app.include_router(autopay.webhook_router)   # POST /webhooks/razorpay (signed, idempotent)
 app.include_router(wa_chat.router, prefix="/admin")  # WhatsApp Live Chat admin API
 app.include_router(wa_template_test.router, prefix="/admin")  # single-recipient template TEST (off unless WHATSAPP_TEMPLATE_TEST_ENABLED=1)
 app.include_router(wa_campaigns.router, prefix="/admin")  # WhatsApp Campaign Manager 2A: permission-gated admin API; sends nothing
@@ -478,6 +481,11 @@ def _ensure_indexes():
             name="subs_store_status",
             background=True,
         )
+        # Razorpay UPI AutoPay - the three collections are created by the first write; these unique indexes are the DB-level
+        # backstop for webhook idempotency / one Razorpay subscription per mandate (existing collections are not touched).
+        db.razorpay_webhook_events.create_index("event_id", name="rzp_events_event_id_unique", unique=True, background=True)
+        db.razorpay_plans.create_index("key", name="rzp_plans_key_unique", unique=True, background=True)
+        db.autopay_mandates.create_index("razorpay_subscription_id", name="autopay_sub_id_unique", unique=True, background=True)
         # Accounts — unified collection indexes
         db.accounts.create_index("phone",       unique=True, background=True, sparse=True)
         db.accounts.create_index("token",       background=True, sparse=True)
