@@ -1,9 +1,8 @@
-"""AutoPay diagnostics (diagnostic-only: no payment business logic lives here).
+"""AutoPay log-safety and Razorpay transport helpers (no payment business logic lives here).
 
-Everything returned to the app or written to a log passes through sanitize(): keys, secrets, signatures, phone numbers, e-mails and full
-Razorpay ids never leave the server. The Razorpay MODE is derived from the PREFIX of the configured key id (rzp_test_ / rzp_live_) - the key
-itself is never exposed. Authorisation is server-side (env allow-list), so one APK serves Test and Live backends."""
-import os
+Everything written to a log passes through sanitize(): keys, secrets, signatures, phone numbers, e-mails and full Razorpay ids never leave the
+server. The Razorpay MODE is derived from the PREFIX of the configured key id (rzp_test_ / rzp_live_) - the key itself is never exposed. It scopes
+the cached Razorpay plans so a Test plan is never reused with a Live key (and vice versa)."""
 import re
 import uuid
 from typing import Optional
@@ -65,27 +64,6 @@ def mode(key_id) -> str:
     return "LIVE" if k.startswith("rzp_live_") else "TEST" if k.startswith("rzp_test_") else "UNKNOWN"
 
 
-def environment() -> str:
-    return sanitize(os.environ.get("RAILWAY_ENVIRONMENT_NAME") or os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("APP_ENV") or "unknown", 40)
-
-
-def _flag(name) -> bool:
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
-
-
-def authorised(merchant: dict, merchant_id) -> bool:
-    """Diagnostics are for named testing accounts only (AUTOPAY_DIAG_MERCHANT_IDS / AUTOPAY_DIAG_PHONES, comma separated) or, on a
-    throw-away staging environment, AUTOPAY_DIAG_ALL=1. Nothing configured = nobody is authorised."""
-    if _flag("AUTOPAY_DIAG_ALL"):
-        return True
-    ids = {x.strip() for x in os.environ.get("AUTOPAY_DIAG_MERCHANT_IDS", "").split(",") if x.strip()}
-    phones = {re.sub(r"\D", "", x) for x in os.environ.get("AUTOPAY_DIAG_PHONES", "").split(",") if x.strip()}
-    if str(merchant_id) in ids:
-        return True
-    ph = re.sub(r"\D", "", str((merchant or {}).get("phone") or ""))
-    return bool(ph) and any(ph == p or (len(p) >= 10 and ph.endswith(p[-10:])) for p in phones)
-
-
 def classify(e) -> dict:
     """Turns ANY exception from a Razorpay call into a safe, stable record. outcome: 'failed' (Razorpay certainly did not act),
     'unknown' (the request may have reached Razorpay - never assume either way)."""
@@ -126,15 +104,7 @@ def classify(e) -> dict:
             "exception": type(e).__name__}
 
 
-def build_diag(*, corr, stage, code, http, description="", key_id=None, outcome="failed", extra=None) -> dict:
-    d = {"corr": corr, "stage": stage, "code": code, "http": http, "description": sanitize(description), "outcome": outcome, "mode": mode(key_id)}
-    for k, v in (extra or {}).items():
-        if v is not None:
-            d[k] = sanitize(v, 240) if isinstance(v, str) else v
-    return d
-
-
-# ── per-attempt tracing of the Razorpay transport (diagnostic copy of routers.merchant_app._razorpay_request) ───────────
+# ── per-attempt tracing of the Razorpay transport (same behaviour as routers.merchant_app._razorpay_request, plus a per-attempt trace) ──
 import time as _time
 
 
