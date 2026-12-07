@@ -77,6 +77,13 @@ def store_effective_end(db, store):
     """effective_end() for a store document, reading its paid/active
     subscriptions (store_id stored as str or ObjectId)."""
     sid = store["_id"]
+    try:                                    # STAGING-ONLY test override (services/autopay_test_override.py); None everywhere else / when none is active
+        from services import autopay_test_override as _tov
+        _test_end = _tov.active_test_expiry(db, sid)
+    except Exception:
+        _test_end = None
+    if _test_end is not None:
+        return _test_end
     ends = [r.get("end_date") for r in db.subscriptions.find(
         {"store_id": {"$in": [str(sid), sid]}, "status": {"$nin": list(UNPAID_STATES)}},
         {"end_date": 1})]

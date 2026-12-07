@@ -476,6 +476,8 @@ def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, 
             db.stores.update_one({"_id": store_oid}, {"$set": {"subscription_end": end, "subscription_plan": mandate["plan"]}})
         log_tx(mandate["merchant_id"], "subscription", f"AutoPay renewal '{store.get('store_name','')}' - {mandate['plan']}", amount=mandate["total"],
                meta={"store_id": mandate["store_id"], "plan": mandate["plan"], "invoice": invoice_no, "autopay": True})
+        from services import autopay_test_override as _tov     # staging test facility: a genuine recorded renewal switches the test override off
+        _tov.consume(db, mandate["store_id"], payment_id)
         result = "renewed"
     db.autopay_mandates.update_one({"_id": mandate["_id"]}, {"$inc": {"paid_count": 1},
                                                                "$set": {"last_charge_at": datetime.utcnow(), "notice": None,

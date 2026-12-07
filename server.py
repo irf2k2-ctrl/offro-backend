@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
 from routers import admin, users, public, merchant_app, popup_campaigns, webhook, wa_chat, wa_template_test, wa_campaigns, dashboard_auth, maps, places, smart_link
 from routers import autopay
+from routers import admin_autopay_staging_tools
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
 from routers import admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
@@ -45,6 +46,7 @@ app.include_router(popup_campaigns.router)
 app.include_router(webhook.router)          # WhatsApp Cloud API webhook — no prefix
 app.include_router(autopay.merchant_router)  # /merchant/autopay/* (Razorpay UPI AutoPay, India)
 app.include_router(autopay.admin_router)    # POST /admin/accounts/{id}/stores/{id}/autopay/cancel (Admin Dashboard)
+app.include_router(admin_autopay_staging_tools.router)   # STAGING-ONLY AutoPay renewal test facility (Super Admin; refused outside staging)
 app.include_router(autopay.webhook_router)   # POST /webhooks/razorpay (signed, idempotent)
 app.include_router(wa_chat.router, prefix="/admin")  # WhatsApp Live Chat admin API
 app.include_router(wa_template_test.router, prefix="/admin")  # single-recipient template TEST (off unless WHATSAPP_TEMPLATE_TEST_ENABLED=1)

@@ -8448,6 +8448,8 @@ function renderAccountDetailHTML(d) {
               const ap = s.autopay || {status:'inactive', can_cancel:false};
               const apActive = ap.status === 'active';
               const apHtml = `<div style="font-size:11px;margin-top:${approveBtn?'6':'0'}px;">AutoPay: <strong style="color:${apActive?'#1a6640':'#888'};">${apActive?'Active':'Inactive'}</strong>${ap.cancel_pending?' <span style="color:#e67e22;">(cancellation pending)</span>':''}</div>`
+                + (ap.test_override ? `<div style="font-size:11px;margin-top:4px;color:#b9770e;">🧪 TEST expiry: ${escHtml(ap.test_override.test_expiry)} (real: ${escHtml(ap.test_override.original_expiry)})</div>` : '')
+                + (ap.test_renewal ? `<button class="btn btn-sm btn-outline-secondary" style="font-size:11px;padding:1px 8px;margin-top:4px;margin-right:4px;" onclick="openTestRenewal('${_secJs(d.account_id)}','${_secJs(s.store_id)}','${_secJs(d.full_name||'')}')">Test Renewal</button>` : '')
                 + (apActive && ap.can_cancel ? `<button class="btn btn-sm btn-outline-danger" style="font-size:11px;padding:1px 8px;margin-top:4px;" onclick="adminCancelAutopay(this,'${_secJs(d.account_id)}','${_secJs(s.store_id)}','${_secJs(d.full_name||'')}')">Cancel AutoPay</button>` : '');
               return `<tr>
                 <td><strong>${escHtml(s.store_name||'—')}</strong></td>
@@ -8479,6 +8481,44 @@ function renderAccountDetailHTML(d) {
     ` : ''}
 
   </div>`;
+}
+
+// STAGING-ONLY (Super Admin) - Accounts -> View -> Stores -> Action -> Test Renewal: make the store look expired for a genuine Razorpay TEST-mode
+// "Charge this now" renewal. Changes no payment, invoice, subscription or Razorpay object. The backend refuses it outside staging.
+async function openTestRenewal(accountId, storeId, name) {
+  const base = `/admin/accounts/${encodeURIComponent(accountId)}/stores/${encodeURIComponent(storeId)}/autopay/test-renewal`;
+  const call = async (suffix, method, body) => {
+    const r = await fetch(base + suffix, {method, credentials:'include', headers: body ? {'Content-Type':'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
+    let d = {}; try { d = await r.json(); } catch(e) {}
+    if (!r.ok) throw new Error((typeof d.detail === 'string' ? d.detail : '') || ('Error ' + r.status));
+    return d;
+  };
+  let v; try { v = await call('', 'GET'); } catch(e) { alert('Test Renewal: ' + e.message); return; }
+  document.getElementById('testRenewalModal')?.remove();
+  const o = v.override && v.override.status === 'active';
+  const m = document.createElement('div'); m.id = 'testRenewalModal';
+  m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:100000;display:flex;align-items:center;justify-content:center;';
+  m.innerHTML = `<div style="background:#fff;border-radius:12px;padding:20px;width:420px;max-width:92vw;font-size:13px;">
+    <div style="font-weight:700;font-size:15px;margin-bottom:2px;">Test Renewal <span style="background:#b9770e;color:#fff;border-radius:5px;padding:1px 6px;font-size:10px;">TEST OPERATION · STAGING ONLY</span></div>
+    <div style="color:#666;margin-bottom:10px;">Changes no payment, invoice, subscription or Razorpay record.</div>
+    <div><b>Store:</b> ${escHtml(v.store_name||'')}</div>
+    <div><b>Current expiry:</b> ${escHtml(v.current_expiry||'—')}${o?` <span style="color:#b9770e;">(TEST; real: ${escHtml(v.original_expiry||'—')})</span>`:''}</div>
+    <div><b>AutoPay:</b> ${v.autopay_status==='active'?'Active':'Inactive'} · plan ${escHtml(v.plan||'')}</div>
+    <div><b>Razorpay subscription:</b> ${escHtml(v.razorpay_subscription||'—')}</div>
+    <div><b>Razorpay Test Mode:</b> ${v.razorpay_sandbox?'✅ confirmed':'❌ '+escHtml(v.razorpay_note||'not confirmed')}</div>
+    ${o ? '' : `<div style="margin-top:10px;"><b>New test expiry:</b>
+      <select id="trWhen" style="margin-left:6px;"><option value="yesterday">Yesterday (${escHtml(v.options.yesterday)}) — shows Expired</option><option value="today">Today (${escHtml(v.options.today)})</option></select></div>`}
+    <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn btn-sm btn-outline-secondary" id="trClose">Close</button>
+      ${o ? '<button class="btn btn-sm btn-warning" id="trRollback">Rollback to original expiry</button>'
+          : `<button class="btn btn-sm btn-primary" id="trConfirm" ${v.razorpay_sandbox?'':'disabled'}>Confirm</button>`}
+    </div></div>`;
+  document.body.appendChild(m);
+  const done = async () => { m.remove(); await openAccountDetail(accountId, name); };
+  m.querySelector('#trClose').onclick = () => m.remove();
+  const go = async (fn) => { const b = m.querySelectorAll('button'); b.forEach(x => x.disabled = true); try { await fn(); await done(); } catch(e) { alert(e.message); b.forEach(x => x.disabled = false); } };
+  const c = m.querySelector('#trConfirm'); if (c) c.onclick = () => go(() => call('', 'POST', {when: m.querySelector('#trWhen').value}));
+  const r = m.querySelector('#trRollback'); if (r) r.onclick = () => go(() => call('/rollback', 'POST'));
 }
 
 // Accounts -> View -> Stores -> Action: cancel ONE store's AutoPay mandate (future automatic payments only; the purchase, invoice and payment are untouched).

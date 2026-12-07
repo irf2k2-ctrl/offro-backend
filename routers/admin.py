@@ -1120,13 +1120,26 @@ def fix_account_roles(a=Depends(get_current_admin)):
     }
 
 
-def _store_autopay(st):
-    """Per-store AutoPay status for the Accounts -> View Stores table (read-only; a failure here never breaks the account view)."""
+def _store_autopay(st, a=None):
+    """Per-store AutoPay status for the Accounts -> View Stores table (read-only; a failure here never breaks the account view).
+    Also tells a Super Admin on STAGING whether the temporary Test Renewal action applies, and shows an active TEST expiry override."""
+    out = {"status": "inactive", "can_cancel": False, "cancel_pending": False}
     try:
         from services import autopay as _ap
-        return _ap.store_autopay(db, st)
+        out = _ap.store_autopay(db, st)
     except Exception:
-        return {"status": "inactive", "can_cancel": False, "cancel_pending": False}
+        pass
+    try:
+        from services import autopay_test_override as _tov
+        if _tov.staging():
+            ov = _tov.get(db, str(st["_id"]))
+            if ov and ov.get("status") == "active":
+                out["test_override"] = {"test_expiry": str(ov.get("test_expiry"))[:10], "original_expiry": str(ov.get("original_expiry"))[:10]}
+            if a and a.get("role_name") == "Super Admin" and (out.get("status") == "active" or ov):
+                out["test_renewal"] = True
+    except Exception:
+        pass
+    return out
 
 
 @router.get("/accounts/{account_id}")
@@ -1240,7 +1253,7 @@ def get_account_detail(account_id: str, a=Depends(get_current_admin)):
                 "plan":     paid_sub_for_store.get("plan","") if paid_sub_for_store else "",
                 "end_date": str(paid_sub_for_store.get("end_date",""))[:10] if paid_sub_for_store else "",
             } if paid_sub_for_store else None,
-            "autopay": _store_autopay(st),
+            "autopay": _store_autopay(st, a),
         })
 
     return {
