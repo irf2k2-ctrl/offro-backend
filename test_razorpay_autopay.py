@@ -7,6 +7,7 @@ import pathlib
 import re
 import sys
 import threading
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -44,7 +45,8 @@ class FakeRzp:
             raise RuntimeError("down")
         body = {}
         if path == "/v1/plans":
-            body = {"id": "plan_1"}
+            self.plans_made = getattr(self, "plans_made", 0) + 1
+            body = {"id": "plan_1" if self.plans_made == 1 else f"plan_{self.plans_made}"}
         elif path == "/v1/subscriptions" and method == "POST":
             self.n += 1
             sid = f"sub_{self.n}"
@@ -109,6 +111,7 @@ def world(monkeypatch):
         fake[col].delete_many({})
     fake.accounts.insert_one({"token": "tokA", "merchant_id": "mA", "name": "A", "phone": "9990000001", "roles": ["merchant"]})
     fake.accounts.insert_one({"token": "tokB", "merchant_id": "mB", "name": "B", "phone": "9990000002", "roles": ["merchant"]})
+    fake.razorpay_plans.create_index("key", unique=True)                                  # as server.py does at start-up
     rz = FakeRzp()
     monkeypatch.setattr(MA, "RAZORPAY_KEY_ID", "rzp_test_x")
     monkeypatch.setattr(MA, "RAZORPAY_KEY_SECRET", KEY_SECRET)
@@ -1100,31 +1103,6 @@ def test_plan_creation_failure_is_diagnosed_at_the_plan_stage(world, monkeypatch
     assert fake.autopay_mandates.count_documents({}) == 0 and fake.subscriptions.count_documents({}) == 0       # nothing was created
 
 
-def test_subscription_creation_failure_with_a_cached_plan_of_an_unrecorded_mode_is_reported_without_assuming_the_cause(world, monkeypatch):
-    rz, _ = world
-    authorise(monkeypatch)
-    paise = AP.quote(fake, "1month")["paise"]
-    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_OLDOLDOLD1234", "plan": "1month", "amount_paise": paise})
-    before = fake.razorpay_plans.find_one({"key": f"1month:{paise}"})
-    failing(monkeypatch, rz, "/v1/subscriptions", RzpHttp(400, "The id provided does not exist"))
-    d = sub_diag(store()).json()["diag"]
-    assert d["stage"] == "subscribe_subscription" and d["code"] == "razorpay_id_not_found" and d["plan_source"] == "cached"
-    assert d["plan_cache_mode"] == "unrecorded" and d["plan_id"] == "plan_...1234"
-    assert "cannot prove a mismatch" in d["hint"]                                                         # the cache is a SUSPECT, not a verdict
-    assert fake.razorpay_plans.find_one({"key": f"1month:{paise}"}) == before                             # the existing plan record is untouched
-
-
-def test_a_cached_plan_of_the_other_mode_is_called_out_as_a_proven_mismatch(world, monkeypatch):
-    rz, _ = world
-    authorise(monkeypatch)
-    monkeypatch.setattr(MA, "RAZORPAY_KEY_ID", "rzp_live_x")
-    paise = AP.quote(fake, "1month")["paise"]
-    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTTESTT9999", "plan": "1month", "mode": "TEST"})
-    failing(monkeypatch, rz, "/v1/subscriptions", RzpHttp(400, "The id provided does not exist"))
-    d = sub_diag(store()).json()["diag"]
-    assert d["mode"] == "LIVE" and d["plan_cache_mode"] == "TEST" and "MISMATCH" in d["hint"]
-
-
 def test_a_newly_created_plan_records_its_mode_and_a_cached_one_is_never_modified(world):
     rz, _ = world
     assert start(store()).status_code == 200
@@ -1356,10 +1334,10 @@ def test_the_first_razorpay_answer_survives_the_fallback_noise(world, monkeypatc
     rz, _ = world
     authorise(monkeypatch)
     paise = AP.quote(fake, "1month")["paise"]
-    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month", "amount_paise": paise})
-    wire = Wire([("/v1/subscriptions", "POST", None)])
-    wire.rules = [("api.razorpay.com", "POST", E400("The id provided does not exist")), ("13.235", None, _rq.exceptions.ConnectionError("reset")),
-                  ("15.206", None, _rq.exceptions.ConnectionError("Connection aborted"))]
+    fake.razorpay_plans.insert_one({"key": f"TEST:1month:{paise}", "mode": "TEST", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month", "amount_paise": paise})
+    wire = Wire([("api.razorpay.com/v1/plans", "POST", _Resp(200, {"id": "plan_FRESHPLAN00001"})),
+                 ("api.razorpay.com/v1/subscriptions", "POST", E400("The id provided does not exist")), ("13.235", None, _rq.exceptions.ConnectionError("reset")),
+                 ("15.206", None, _rq.exceptions.ConnectionError("Connection aborted"))])
     real_transport(monkeypatch, wire)
     capsys.readouterr()
     r = sub_diag(store(), corr="corr-trace-0001")
@@ -1370,7 +1348,9 @@ def test_the_first_razorpay_answer_survives_the_fallback_noise(world, monkeypatc
     assert [(a["target"], a["answered_by_razorpay"], a["http"]) for a in d["attempts"]] == [("dns", True, 400), ("ip1", False, None), ("ip2", False, None)]
     assert d["first_error"]["target"] == "dns" and d["first_error"]["http"] == 400
     rows, raw = _lines(capsys, "SUBSCRIBE")
-    assert rows[0]["rzp_description"] == "The id provided does not exist" and len(rows[0]["attempts"]) == 3 and rows[0]["corr"] == "corr-trace-0001"
+    failed = [r_ for r_ in rows if r_.get("outcome") == "failed"][0]
+    assert failed["rzp_description"] == "The id provided does not exist" and len(failed["attempts"]) == 3 and failed["corr"] == "corr-trace-0001"
+    assert any(r_.get("outcome") == "plan_refresh" for r_ in rows)                                  # the one allowed refresh happened first
     assert KEY_SECRET not in raw and "rzp_test_x" not in raw
     assert fake.autopay_mandates.count_documents({}) == 0 and fake.subscriptions.count_documents({}) == 0
 
@@ -1378,7 +1358,7 @@ def test_the_first_razorpay_answer_survives_the_fallback_noise(world, monkeypatc
 def test_when_razorpay_never_answers_the_network_code_stays_and_every_attempt_is_listed(world, monkeypatch):
     authorise(monkeypatch)
     paise = AP.quote(fake, "1month")["paise"]
-    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month"})
+    fake.razorpay_plans.insert_one({"key": f"TEST:1month:{paise}", "mode": "TEST", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month", "amount_paise": paise})
     real_transport(monkeypatch, Wire([("api.razorpay.com", None, _rq.exceptions.ReadTimeout("t")), ("13.235", None, _rq.exceptions.ConnectionError("x")),
                                       ("15.206", None, _rq.exceptions.ConnectionError("y"))]))
     d = sub_diag(store()).json()["diag"]
@@ -1441,3 +1421,225 @@ def test_the_probe_lists_its_attempts_too(world, monkeypatch):
     real_transport(monkeypatch, Wire([("api.razorpay.com", None, _Resp(200, {"items": []}))]))
     p = c.get("/merchant/autopay/diagnostic?probe=1", headers=HA).json()["probe"]
     assert p["ok"] is True and p["attempts"] == [{"target": "dns", "ok": True, "http": 200, "ms": p["attempts"][0]["ms"]}]
+
+
+# ── plan cache isolation by Razorpay mode ───────────────────────────────────────────────────────────────────────────
+def set_mode(monkeypatch, mode):
+    monkeypatch.setattr(MA, "RAZORPAY_KEY_ID", "rzp_live_x" if mode == "LIVE" else "rzp_test_x")
+
+
+def legacy_plan(pid="plan_LEGACYPLAN0001"):
+    paise = AP.quote(fake, "1month")["paise"]
+    d = {"key": f"1month:{paise}", "razorpay_plan_id": pid, "plan": "1month", "amount_paise": paise}
+    fake.razorpay_plans.insert_one(dict(d))
+    return d, paise
+
+
+def test_test_and_live_plans_are_cached_separately(world, monkeypatch):
+    rz, _ = world
+    set_mode(monkeypatch, "TEST")
+    assert start(store()).status_code == 200
+    set_mode(monkeypatch, "LIVE")
+    assert start(store()).status_code == 200
+    assert rz.count("/v1/plans") == 2                                                          # Live did NOT reuse the Test plan
+    docs = {d["mode"]: d for d in fake.razorpay_plans.find({})}
+    assert set(docs) == {"TEST", "LIVE"} and docs["TEST"]["razorpay_plan_id"] != docs["LIVE"]["razorpay_plan_id"]
+    assert docs["TEST"]["key"].startswith("TEST:1month:") and docs["LIVE"]["key"].startswith("LIVE:1month:")
+    assert [rz.subs[k]["plan_id"] for k in ("sub_1", "sub_2")] == [docs["TEST"]["razorpay_plan_id"], docs["LIVE"]["razorpay_plan_id"]]
+    set_mode(monkeypatch, "TEST")
+    assert start(store()).status_code == 200 and rz.count("/v1/plans") == 2                       # each mode still reuses its own
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "TEST"])
+def test_an_unrecorded_cache_entry_is_never_reused_and_is_left_untouched(world, monkeypatch, mode):
+    rz, _ = world
+    set_mode(monkeypatch, mode)
+    legacy, paise = legacy_plan()
+    snapshot = fake.razorpay_plans.find_one({"key": legacy["key"]})
+    assert start(store()).status_code == 200
+    assert rz.count("/v1/plans") == 1                                                           # a fresh plan was made for this mode
+    assert rz.subs["sub_1"]["plan_id"] != "plan_LEGACYPLAN0001"
+    assert fake.razorpay_plans.find_one({"key": legacy["key"]}) == snapshot                    # historical record: same id, no mode added, not deleted
+    assert fake.razorpay_plans.find_one({"mode": mode})["key"] == f"{mode}:1month:{paise}"
+
+
+def test_a_plan_of_the_other_mode_is_not_reused(world, monkeypatch):
+    rz, _ = world
+    set_mode(monkeypatch, "LIVE")
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"TEST:1month:{paise}", "mode": "TEST", "razorpay_plan_id": "plan_TESTONLY000001", "plan": "1month", "amount_paise": paise})
+    assert start(store()).status_code == 200 and rz.count("/v1/plans") == 1
+    assert rz.subs["sub_1"]["plan_id"] != "plan_TESTONLY000001"
+    assert fake.razorpay_plans.count_documents({"mode": "TEST"}) == 1
+
+
+def test_the_plan_that_is_created_keeps_the_same_amount_currency_and_interval(world):
+    rz, _ = world
+    q = AP.quote(fake, "1month")
+    start(store())
+    body = next(b for _m, p, b in rz.calls if p == "/v1/plans")
+    assert body == {"period": "monthly", "interval": 1, "item": {"name": "OffrO store subscription - 1month", "amount": q["paise"], "currency": "INR"},
+                    "notes": {"offro_plan": "1month"}}
+    sub = next(b for _m, p, b in rz.calls if p == "/v1/subscriptions")
+    assert sub["total_count"] == AP.PLAN_CYCLES["1month"][2] and sub["quantity"] == 1 and sub["customer_notify"] == 1
+
+
+def _dyn_transport(monkeypatch, known_plans, sub_error=None):
+    """requests.request stand-in: Razorpay knows only [known_plans]; a subscription on another plan is rejected like the real API does."""
+    log = []
+
+    def req(method, url, **kw):
+        if "api.razorpay.com" not in url:
+            raise _rq.exceptions.ConnectionError("fallback ip")
+        path = url.split("api.razorpay.com", 1)[1]
+        body = kw.get("json") or {}
+        log.append((method, path, body))
+        if path == "/v1/plans" and method == "POST":
+            pid = f"plan_NEWPLAN{len([1 for m, p, _b in log if p == '/v1/plans']):07d}"
+            known_plans.append(pid)
+            return _Resp(200, {"id": pid})
+        if path == "/v1/subscriptions" and method == "POST":
+            if sub_error:
+                return E400(sub_error)
+            if body["plan_id"] not in known_plans:
+                return E400("The ID provided is invalid or could not be found.")
+            return _Resp(200, {"id": "sub_FRESH000000001", "status": "created", "plan_id": body["plan_id"]})
+        raise AssertionError((method, path))
+    monkeypatch.setattr(MA, "_razorpay_request", RA._ORIG_TRANSPORT)
+    monkeypatch.setattr(MA._req_module, "request", req)
+    return log
+
+
+def test_a_cached_plan_unknown_to_the_current_account_is_replaced_by_a_fresh_one(world, monkeypatch):
+    set_mode(monkeypatch, "LIVE")
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"LIVE:1month:{paise}", "mode": "LIVE", "razorpay_plan_id": "plan_GONEPLAN000001", "plan": "1month",
+                                    "amount_paise": paise, "created_at": datetime.utcnow()})
+    log = _dyn_transport(monkeypatch, known_plans=[])
+    r = start(store())
+    assert r.status_code == 200 and r.json()["razorpay_subscription_id"] == "sub_FRESH000000001"
+    assert [(m, p) for m, p, _b in log] == [("POST", "/v1/subscriptions"), ("POST", "/v1/plans"), ("POST", "/v1/subscriptions")]
+    assert log[2][2]["plan_id"] == "plan_NEWPLAN0000001" and log[2][2]["plan_id"] != "plan_GONEPLAN000001"
+    old = fake.razorpay_plans.find_one({"razorpay_plan_id": "plan_GONEPLAN000001"})
+    assert old and old["stale"] is True and old["stale_reason"] == "razorpay_id_not_found" and old["mode"] == "LIVE"    # kept, only flagged
+    new = fake.razorpay_plans.find_one({"razorpay_plan_id": "plan_NEWPLAN0000001"})
+    assert new["mode"] == "LIVE" and new["status"] == "ready" and new["key"].startswith("LIVE:1month:") and new["amount_paise"] == paise
+    assert fake.autopay_mandates.find_one({})["razorpay_plan_id"] == "plan_NEWPLAN0000001" if "razorpay_plan_id" in fake.autopay_mandates.find_one({}) else True
+    assert fake.razorpay_plans.count_documents({}) == 2
+    assert start(store()).status_code == 200 and len([1 for _m, p, _b in log if p == "/v1/plans"]) == 1       # the fresh plan is now the cached one
+
+
+def test_no_cached_plan_creates_one_with_the_current_mode_and_a_second_request_reuses_it(world, monkeypatch):
+    set_mode(monkeypatch, "LIVE")
+    log = _dyn_transport(monkeypatch, known_plans=[])
+    assert start(store()).status_code == 200 and start(store()).status_code == 200
+    assert len([1 for _m, p, _b in log if p == "/v1/plans"]) == 1
+    assert fake.razorpay_plans.find_one({})["mode"] == "LIVE"
+
+
+def test_other_subscription_errors_do_not_trigger_a_plan_refresh(world, monkeypatch):
+    set_mode(monkeypatch, "LIVE")
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"LIVE:1month:{paise}", "mode": "LIVE", "razorpay_plan_id": "plan_GOODPLAN000001", "plan": "1month",
+                                    "amount_paise": paise, "created_at": datetime.utcnow()})
+    log = _dyn_transport(monkeypatch, known_plans=["plan_GOODPLAN000001"], sub_error="Subscriptions is not enabled on this account")
+    assert start(store()).status_code == 502
+    assert len([1 for m, p, _b in log if p == "/v1/subscriptions"]) == 1 and not any(p == "/v1/plans" for _m, p, _b in log)
+    assert not fake.razorpay_plans.find_one({"razorpay_plan_id": "plan_GOODPLAN000001"}).get("stale")
+
+
+def test_if_the_fresh_plan_is_also_rejected_it_stops_after_one_refresh(world, monkeypatch):
+    set_mode(monkeypatch, "LIVE")
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"LIVE:1month:{paise}", "mode": "LIVE", "razorpay_plan_id": "plan_GONEPLAN000001", "plan": "1month",
+                                    "amount_paise": paise, "created_at": datetime.utcnow()})
+    log = _dyn_transport(monkeypatch, known_plans=[], sub_error="The ID provided is invalid or could not be found.")
+    assert start(store()).status_code == 502
+    assert len([1 for _m, p, _b in log if p == "/v1/plans"]) == 1 and len([1 for _m, p, _b in log if p == "/v1/subscriptions"]) == 2
+    assert fake.autopay_mandates.count_documents({}) == 0 and fake.subscriptions.count_documents({}) == 0
+
+
+def test_concurrent_requests_create_one_plan(world):
+    created, errors, ids = [], [], []
+    lock = threading.Lock()
+
+    def slow_rzp(method, path, body=None):
+        time.sleep(0.4)
+        with lock:
+            created.append(path)
+        return {"id": "plan_CONCURRENT00001"}
+    barrier = threading.Barrier(8)
+
+    def go():
+        barrier.wait()
+        try:
+            ids.append(AP.get_or_create_plan(fake, slow_rzp, "1month", 5250, "LIVE"))
+        except Exception as e:
+            errors.append(repr(e))
+    ts = [threading.Thread(target=go) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors and created == ["/v1/plans"] and set(ids) == {"plan_CONCURRENT00001"}
+    assert fake.razorpay_plans.count_documents({"mode": "LIVE"}) == 1
+
+
+def test_concurrent_modes_do_not_block_or_share(world):
+    out = {}
+
+    def go(mode):
+        out[mode] = AP.get_or_create_plan(fake, lambda m, p, b=None: {"id": f"plan_{mode}PLAN0000001"}, "1month", 5250, mode)
+    ts = [threading.Thread(target=go, args=(m,)) for m in ("TEST", "LIVE")]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert out == {"TEST": "plan_TESTPLAN0000001", "LIVE": "plan_LIVEPLAN0000001"}
+
+
+def test_a_failed_plan_creation_is_flagged_and_the_next_attempt_creates_a_new_revision(world):
+    def bad(method, path, body=None):
+        raise RuntimeError("razorpay down")
+    with pytest.raises(RuntimeError):
+        AP.get_or_create_plan(fake, bad, "1month", 5250, "LIVE")
+    failed = fake.razorpay_plans.find_one({"mode": "LIVE"})
+    assert failed["stale"] is True and failed["stale_reason"] == "creation_failed" and "razorpay_plan_id" not in failed
+    assert AP.get_or_create_plan(fake, lambda m, p, b=None: {"id": "plan_RECOVERED000001"}, "1month", 5250, "LIVE") == "plan_RECOVERED000001"
+    assert sorted(d["key"] for d in fake.razorpay_plans.find({})) == ["LIVE:1month:5250", "LIVE:1month:5250:r1"]
+
+
+def test_an_abandoned_claim_is_retired_and_replaced(world, monkeypatch):
+    monkeypatch.setattr(AP, "PLAN_WAIT_S", 0.3)
+    old = datetime.utcnow() - timedelta(minutes=5)
+    fake.razorpay_plans.insert_one({"key": "LIVE:1month:5250", "mode": "LIVE", "plan": "1month", "amount_paise": 5250, "status": "creating", "created_at": old, "claimed_at": old})
+    assert AP.get_or_create_plan(fake, lambda m, p, b=None: {"id": "plan_AFTERCRASH00001"}, "1month", 5250, "LIVE") == "plan_AFTERCRASH00001"
+    assert fake.razorpay_plans.find_one({"key": "LIVE:1month:5250"})["stale_reason"] == "creation_abandoned"
+    assert fake.razorpay_plans.count_documents({}) == 2
+
+
+def test_a_fresh_claim_of_another_request_is_waited_for_not_duplicated(world):
+    now = datetime.utcnow()
+    fake.razorpay_plans.insert_one({"key": "LIVE:1month:5250", "mode": "LIVE", "plan": "1month", "amount_paise": 5250, "status": "creating", "created_at": now, "claimed_at": now})
+    made = []
+
+    def finish():
+        time.sleep(0.3)
+        fake.razorpay_plans.update_one({"key": "LIVE:1month:5250"}, {"$set": {"razorpay_plan_id": "plan_OTHERWINS00001", "status": "ready"}})
+    t = threading.Thread(target=finish)
+    t.start()
+    got = AP.get_or_create_plan(fake, lambda m, p, b=None: made.append(p) or {"id": "plan_DUPLICATE0001"}, "1month", 5250, "LIVE")
+    t.join()
+    assert got == "plan_OTHERWINS00001" and made == []
+
+
+def test_the_diagnostic_plan_check_marks_which_entries_can_be_reused(world, monkeypatch):
+    authorise(monkeypatch)
+    set_mode(monkeypatch, "LIVE")
+    legacy_plan()
+    start(store())
+    rows = c.get("/merchant/autopay/diagnostic?plan_check=1", headers=HA).json()["plan_check"]
+    by = {r["cached_mode"]: r for r in rows}
+    assert by["unrecorded"]["reused_for_new_subscriptions"] is False and by["LIVE"]["reused_for_new_subscriptions"] is True
+
+
+def test_plan_cache_changes_are_confined_to_autopay():
+    for f in ("routers/merchant_app.py", "server.py"):
+        src = open(f, encoding="utf-8").read()
+        assert "get_or_create_plan" not in src and "find_cached_plan" not in src, f

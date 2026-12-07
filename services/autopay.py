@@ -94,22 +94,71 @@ def quote(db, plan: str) -> dict:
             "paise": int(round(total * 100))}
 
 
-def get_or_create_plan(db, rzp, plan: str, paise: int) -> str:
-    """The Razorpay Plan id for (plan, amount); created once and cached, so an admin price change simply creates a new Plan."""
-    key = f"{plan}:{paise}"
-    hit = db.razorpay_plans.find_one({"key": key})
-    if hit and hit.get("razorpay_plan_id"):
-        return hit["razorpay_plan_id"]
+PLAN_WAIT_S, PLAN_ABANDON_S = 15.0, 60.0     # how long a request waits for another request that is creating the same Plan / when a claim is considered abandoned
+
+
+def plan_key(mode: str, plan: str, paise: int, rev: int = 0) -> str:
+    """Mode-scoped cache key. Historical keys ('1month:5250') carry no mode and are never read again - they are kept untouched."""
+    return f"{mode}:{plan}:{paise}" + (f":r{rev}" if rev else "")
+
+
+def find_cached_plan(db, mode: str, plan: str, paise: int):
+    """The usable cached Plan for THIS Razorpay mode (Test and Live never share one). Entries without a recorded mode, entries of the other mode,
+    placeholders still being created and entries marked stale are ignored. Read-only."""
+    return db.razorpay_plans.find_one({"mode": mode, "plan": plan, "amount_paise": paise, "razorpay_plan_id": {"$nin": [None, ""]}, "stale": {"$ne": True}},
+                                      sort=[("created_at", -1)])
+
+
+def mark_plan_stale(db, plan_id: str, mode: str, reason: str) -> None:
+    """Razorpay says this Plan id does not exist for the current account: stop reusing it. The record (and its id) is KEPT - only flagged."""
+    db.razorpay_plans.update_one({"razorpay_plan_id": plan_id, "mode": mode, "stale": {"$ne": True}},
+                                 {"$set": {"stale": True, "stale_reason": reason, "stale_at": datetime.utcnow()}})
+
+
+def get_or_create_plan(db, rzp, plan: str, paise: int, mode: str) -> str:
+    """The Razorpay Plan id for (mode, plan, amount): created once per mode and cached, so an admin price change simply creates a new Plan.
+    A claim document (unique key) makes concurrent requests create ONE Plan: the others wait for it. Existing records are never overwritten."""
+    base = {"mode": mode, "plan": plan, "amount_paise": paise}
     period, interval, _count = PLAN_CYCLES[plan]
-    res = rzp("POST", "/v1/plans", {"period": period, "interval": interval,
-                                    "item": {"name": f"OffrO store subscription - {plan}", "amount": paise, "currency": "INR"},
-                                    "notes": {"offro_plan": plan}})
-    pid = (res or {}).get("id")
-    if not pid:
-        raise RuntimeError("razorpay_plan_failed")
-    db.razorpay_plans.update_one({"key": key}, {"$setOnInsert": {"key": key, "razorpay_plan_id": pid, "plan": plan, "amount_paise": paise,
-                                                                 "created_at": datetime.utcnow()}}, upsert=True)
-    return (db.razorpay_plans.find_one({"key": key}) or {}).get("razorpay_plan_id") or pid
+    for _round in range(6):
+        hit = find_cached_plan(db, mode, plan, paise)
+        if hit:
+            return hit["razorpay_plan_id"]
+        # The revision counts only SETTLED entries (stale or finished): a live claim of another request keeps the same key, so the unique key makes
+        # concurrent requests collide (and wait) instead of each creating its own Plan.
+        rev = db.razorpay_plans.count_documents({**base, "$or": [{"stale": True}, {"razorpay_plan_id": {"$nin": [None, ""]}}]})
+        now = datetime.utcnow()
+        claim = {"key": plan_key(mode, plan, paise, rev), **base, "status": "creating", "created_at": now, "claimed_at": now}
+        try:
+            db.razorpay_plans.insert_one(dict(claim))
+        except Exception as e:
+            if not _is_dup(e):
+                raise
+            # Another request holds this claim (or the revision already exists): wait for its Plan, else retire an abandoned claim and go again.
+            deadline = time.monotonic() + PLAN_WAIT_S
+            while time.monotonic() < deadline:
+                hit = find_cached_plan(db, mode, plan, paise)
+                if hit:
+                    return hit["razorpay_plan_id"]
+                time.sleep(0.1)
+            db.razorpay_plans.update_many({**base, "status": "creating", "razorpay_plan_id": {"$exists": False},
+                                           "claimed_at": {"$lt": datetime.utcnow() - timedelta(seconds=PLAN_ABANDON_S)}},
+                                          {"$set": {"stale": True, "stale_reason": "creation_abandoned", "stale_at": datetime.utcnow()}})
+            continue
+        try:
+            res = rzp("POST", "/v1/plans", {"period": period, "interval": interval,
+                                            "item": {"name": f"OffrO store subscription - {plan}", "amount": paise, "currency": "INR"},
+                                            "notes": {"offro_plan": plan}})
+            pid = (res or {}).get("id")
+            if not pid:
+                raise RuntimeError("razorpay_plan_failed")
+        except Exception:
+            db.razorpay_plans.update_one({"key": claim["key"], "razorpay_plan_id": {"$exists": False}},
+                                         {"$set": {"stale": True, "stale_reason": "creation_failed", "stale_at": datetime.utcnow()}})
+            raise
+        db.razorpay_plans.update_one({"key": claim["key"]}, {"$set": {"razorpay_plan_id": pid, "status": "ready", "mode": mode}})
+        return pid
+    raise RuntimeError("razorpay_plan_busy")
 
 
 

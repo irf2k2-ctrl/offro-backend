@@ -144,7 +144,7 @@ def autopay_diagnostic(store_id: str = "", probe: int = 0, plan_check: int = 0, 
     kid, ksec = _keys()
     el = _eligibility(m, kid, ksec)
     cache = {"TEST": 0, "LIVE": 0, "unrecorded": 0}
-    for d in db.razorpay_plans.find({}, {"mode": 1}).limit(200):
+    for d in db.razorpay_plans.find({"razorpay_plan_id": {"$nin": [None, ""]}}, {"mode": 1}).limit(200):
         cache[d.get("mode") if d.get("mode") in ("TEST", "LIVE") else "unrecorded"] += 1
     out = {"corr": _CORR.get(), "environment": AD.environment(), "mode": AD.mode(kid), "keys_configured": bool(kid and ksec),
            "eligibility": el, "webhook_secret_configured": bool(AP.webhook_secret()), "autopay_disabled_flag": not AP.enabled() and bool(AP.webhook_secret()),
@@ -183,9 +183,10 @@ def _plan_check(kid):
     """READ-ONLY: asks Razorpay (GET /v1/plans/<id>) whether each cached plan id exists under the CURRENT key (Test or Live). Creates, changes
     and deletes nothing at Razorpay and nothing in the database."""
     cur, res = AD.mode(kid), []
-    for d in db.razorpay_plans.find({}).sort("created_at", -1).limit(5):
+    for d in db.razorpay_plans.find({"razorpay_plan_id": {"$nin": [None, ""]}}).sort("created_at", -1).limit(5):
         pid = d.get("razorpay_plan_id")
-        row = {"plan_id": AD.mask_id(pid), "cached_mode": d.get("mode") or "unrecorded", "cached_amount_paise": d.get("amount_paise"), "current_key_mode": cur,
+        row = {"plan_id": AD.mask_id(pid), "cached_mode": d.get("mode") or "unrecorded", "stale": bool(d.get("stale")),
+               "reused_for_new_subscriptions": bool(d.get("mode") == cur and not d.get("stale")), "cached_amount_paise": d.get("amount_paise"), "current_key_mode": cur,
                "created_at": str(d.get("created_at"))[:19] if d.get("created_at") else None}
         if not (isinstance(pid, str) and re.match(r"^plan_[A-Za-z0-9]{6,30}$", pid)):
             row.update(verdict="invalid_cached_id", attempts=[])
@@ -215,6 +216,14 @@ def _note(**kw):
     r = _REQ.get()
     if r is not None:
         r.update(kw)
+
+
+def _plan_id_rejected(e) -> bool:
+    """True when RAZORPAY ITSELF answered 'that id does not exist' (taken from the first attempt that got an HTTP answer, so fallback noise cannot hide it)."""
+    calls = (_REQ.get() or {}).get("calls") or []
+    first = AD.first_razorpay_answer(calls[-1]["attempts"]) if calls else None
+    code = first["code"] if first else AD.classify(e)["code"]
+    return code == "razorpay_id_not_found"
 
 
 def _fail_subscribe(e, stage, plan, kid, cached):
@@ -355,20 +364,36 @@ def autopay_subscribe(data: dict, m=Depends(get_merchant)):
             pass
 
     stage = "plan"
-    plan_key = f"{plan}:{q['paise']}"
-    cached = db.razorpay_plans.find_one({"key": plan_key})            # read-only: tells the diagnostics whether a cached plan id is about to be used
+    mode = AD.mode(kid)
+    cached = AP.find_cached_plan(db, mode, plan, q["paise"])           # read-only; only a plan recorded for THIS mode is ever reused
+    refreshed = False
     try:
-        plan_id = AP.get_or_create_plan(db, _rzp, plan, q["paise"])
-        if not (cached and cached.get("razorpay_plan_id")):           # just created by this request: remember which Razorpay mode made it (new record only)
-            db.razorpay_plans.update_one({"key": plan_key, "mode": {"$exists": False}}, {"$set": {"mode": AD.mode(kid)}})
-        _note(stage="subscribe_plan", plan_source="cached" if cached else "created", plan_id=AD.mask_id(plan_id),
-              plan_cache_mode=(cached or {}).get("mode") or ("unrecorded" if cached else AD.mode(kid)))
+        plan_id = AP.get_or_create_plan(db, _rzp, plan, q["paise"], mode)
+        _note(stage="subscribe_plan", plan_source="cached" if cached else "created", plan_id=AD.mask_id(plan_id), plan_cache_mode=mode)
         stage = "subscription"
         _note(stage="subscribe_subscription")
         _period, _interval, count = AP.PLAN_CYCLES[plan]
-        rs = _rzp("POST", "/v1/subscriptions", {"plan_id": plan_id, "total_count": count, "quantity": 1, "customer_notify": 1,
-                                                  "notes": {"offro_merchant_id": str(mid), "offro_store_id": store_id, "offro_plan": plan,
-                                                             "offro_kind": AP.KIND}})
+
+        def _create_subscription(pid_):
+            return _rzp("POST", "/v1/subscriptions", {"plan_id": pid_, "total_count": count, "quantity": 1, "customer_notify": 1,
+                                                       "notes": {"offro_merchant_id": str(mid), "offro_store_id": store_id, "offro_plan": plan,
+                                                                  "offro_kind": AP.KIND}})
+        try:
+            rs = _create_subscription(plan_id)
+        except Exception as e1:
+            if not (cached and not refreshed and _plan_id_rejected(e1)):
+                raise
+            # Razorpay does not know this cached Plan under the current account (nothing was created by that rejected call): flag it - the record
+            # and its id are KEPT - make a fresh Plan with the current mode's credentials, and retry the subscription once.
+            AP.mark_plan_stale(db, plan_id, mode, "razorpay_id_not_found")
+            refreshed = True
+            _alog("SUBSCRIBE", outcome="plan_refresh", stage="subscribe_plan", mode=mode, stale_plan_id=AD.mask_id(plan_id))
+            stage = "plan"
+            plan_id = AP.get_or_create_plan(db, _rzp, plan, q["paise"], mode)
+            _note(stage="subscribe_plan", plan_source="refreshed", plan_id=AD.mask_id(plan_id), plan_cache_mode=mode, plan_refreshed=True)
+            stage = "subscription"
+            _note(stage="subscribe_subscription")
+            rs = _create_subscription(plan_id)
     except HTTPException:
         raise
     except Exception as e:
