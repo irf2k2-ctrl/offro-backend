@@ -1291,3 +1291,153 @@ def test_pay_once_and_other_modules_know_nothing_about_the_diagnostics():
     for f in ("routers/merchant_app.py", "server.py"):
         src = open(f, encoding="utf-8").read()
         assert "autopay_diag" not in src and "X-Autopay-Diag" not in src and "_diagnosable" not in src, f
+
+
+# ── per-attempt tracing + read-only cached-plan check (diagnostics only) ─────────────────────────────────────────────
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._b = status, body
+
+    def json(self):
+        return self._b
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise _rq.HTTPError(f"{self.status_code} Client Error", response=self)
+
+
+class Wire:
+    """Scripted stand-in for requests.request: records every call; each rule is (substring of url, method or None, action)."""
+    def __init__(self, rules):
+        self.rules, self.calls = rules, []
+
+    def __call__(self, method, url, **kw):
+        self.calls.append((method, url, kw.get("headers"), kw.get("verify"), kw.get("timeout"), kw.get("json")))
+        for sub, meth, act in self.rules:
+            if sub in url and (meth is None or meth == method):
+                if isinstance(act, Exception):
+                    raise act
+                return act
+        raise AssertionError(f"unscripted call {method} {url}")
+
+
+def real_transport(monkeypatch, wire):
+    monkeypatch.setattr(MA, "_razorpay_request", RA._ORIG_TRANSPORT)
+    monkeypatch.setattr(MA._req_module, "request", wire)
+
+
+E400 = lambda d, c="BAD_REQUEST_ERROR": _Resp(400, {"error": {"code": c, "description": d}})
+
+
+@pytest.mark.parametrize("script", [
+    [("api.razorpay.com", None, _Resp(200, {"id": "x"}))],                                                          # DNS works
+    [("api.razorpay.com", None, E400("bad")), ("13.235", None, _rq.exceptions.ConnectionError("reset")), ("15.206", None, _rq.exceptions.ConnectionError("reset"))],
+    [("api.razorpay.com", None, _rq.exceptions.ConnectTimeout("t")), ("13.235", None, _Resp(200, {"id": "y"}))],     # fallback succeeds
+    [("api.razorpay.com", None, _rq.exceptions.SSLError("c")), ("13.235", None, E400("no")), ("15.206", None, _Resp(500, {}))],
+])
+def test_the_traced_transport_behaves_exactly_like_the_original_helper(monkeypatch, script):
+    """Tracing must not change what is sent, in which order, or what the caller gets back / is raised."""
+    orig_wire, new_wire = Wire(list(script)), Wire(list(script))
+    monkeypatch.setattr(MA._req_module, "request", orig_wire)
+    try:
+        r1 = ("ok", MA._RZP_HOST and RA._ORIG_TRANSPORT("POST", "/v1/subscriptions", ("k", "s"), {"a": 1}).json())
+    except Exception as e:
+        r1 = ("err", type(e).__name__, getattr(getattr(e, "response", None), "status_code", None))
+    trace = []
+    try:
+        r2 = ("ok", AD.traced_request(new_wire, MA._RZP_HOST, MA._RZP_IPS, "POST", "/v1/subscriptions", ("k", "s"), {"a": 1}, trace).json())
+    except Exception as e:
+        r2 = ("err", type(e).__name__, getattr(getattr(e, "response", None), "status_code", None))
+    assert r1 == r2 and orig_wire.calls == new_wire.calls
+    assert [t["target"] for t in trace] == ["dns", "ip1", "ip2"][:len(trace)] and trace[-1]["ok"] == (r2[0] == "ok")
+
+
+def test_the_first_razorpay_answer_survives_the_fallback_noise(world, monkeypatch, capsys):
+    rz, _ = world
+    authorise(monkeypatch)
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month", "amount_paise": paise})
+    wire = Wire([("/v1/subscriptions", "POST", None)])
+    wire.rules = [("api.razorpay.com", "POST", E400("The id provided does not exist")), ("13.235", None, _rq.exceptions.ConnectionError("reset")),
+                  ("15.206", None, _rq.exceptions.ConnectionError("Connection aborted"))]
+    real_transport(monkeypatch, wire)
+    capsys.readouterr()
+    r = sub_diag(store(), corr="corr-trace-0001")
+    d = r.json()["diag"]
+    assert r.status_code == 502 and "Could not start AutoPay" in r.json()["detail"]
+    assert d["code"] == "razorpay_id_not_found" and d["razorpay_http"] == 400 and d["razorpay_description"] == "The id provided does not exist"     # NOT network_unreachable
+    assert d["final_attempt_code"] == "network_unreachable" and d["outcome"] == "failed"
+    assert [(a["target"], a["answered_by_razorpay"], a["http"]) for a in d["attempts"]] == [("dns", True, 400), ("ip1", False, None), ("ip2", False, None)]
+    assert d["first_error"]["target"] == "dns" and d["first_error"]["http"] == 400
+    rows, raw = _lines(capsys, "SUBSCRIBE")
+    assert rows[0]["rzp_description"] == "The id provided does not exist" and len(rows[0]["attempts"]) == 3 and rows[0]["corr"] == "corr-trace-0001"
+    assert KEY_SECRET not in raw and "rzp_test_x" not in raw
+    assert fake.autopay_mandates.count_documents({}) == 0 and fake.subscriptions.count_documents({}) == 0
+
+
+def test_when_razorpay_never_answers_the_network_code_stays_and_every_attempt_is_listed(world, monkeypatch):
+    authorise(monkeypatch)
+    paise = AP.quote(fake, "1month")["paise"]
+    fake.razorpay_plans.insert_one({"key": f"1month:{paise}", "razorpay_plan_id": "plan_TESTMODE12345", "plan": "1month"})
+    real_transport(monkeypatch, Wire([("api.razorpay.com", None, _rq.exceptions.ReadTimeout("t")), ("13.235", None, _rq.exceptions.ConnectionError("x")),
+                                      ("15.206", None, _rq.exceptions.ConnectionError("y"))]))
+    d = sub_diag(store()).json()["diag"]
+    assert d["code"] == "network_unreachable" and d["outcome"] == "unknown"
+    assert [a["code"] for a in d["attempts"]] == ["read_timeout", "network_unreachable", "network_unreachable"] and all(not a["answered_by_razorpay"] for a in d["attempts"])
+
+
+def plan_doc(mode=None, pid="plan_LIVEPLAN123456", paise=5250):
+    fake.razorpay_plans.delete_many({})
+    d = {"key": f"1month:{paise}", "razorpay_plan_id": pid, "plan": "1month", "amount_paise": paise}
+    if mode:
+        d["mode"] = mode
+    fake.razorpay_plans.insert_one(d)
+    return d
+
+
+def test_plan_check_reports_a_plan_that_exists_in_the_current_mode(world, monkeypatch):
+    authorise(monkeypatch)
+    plan_doc()
+    wire = Wire([("/v1/plans/plan_LIVEPLAN123456", "GET", _Resp(200, {"id": "plan_LIVEPLAN123456", "period": "monthly", "interval": 1,
+                                                                    "item": {"amount": 5250, "currency": "INR", "name": "x"}}))])
+    real_transport(monkeypatch, wire)
+    before = list(fake.razorpay_plans.find({}))
+    d = c.get("/merchant/autopay/diagnostic?plan_check=1", headers=HA).json()["plan_check"]
+    assert d[0]["verdict"] == "exists_in_current_mode" and d[0]["matches_cached_amount"] is True and d[0]["plan_id"] == "plan_...3456"
+    assert d[0]["cached_mode"] == "unrecorded" and d[0]["attempts"][0]["target"] == "dns"
+    assert all(call[0] == "GET" for call in wire.calls) and len(wire.calls) == 1                         # read-only, one call
+    assert list(fake.razorpay_plans.find({})) == before                                                    # the cache is untouched
+
+
+def test_plan_check_proves_a_plan_from_the_other_mode_even_if_the_fallbacks_fail(world, monkeypatch):
+    authorise(monkeypatch)
+    plan_doc(mode="TEST")
+    monkeypatch.setattr(MA, "RAZORPAY_KEY_ID", "rzp_live_x")
+    real_transport(monkeypatch, Wire([("api.razorpay.com", None, E400("The id provided does not exist")), ("13.235", None, _rq.exceptions.ConnectionError("r")),
+                                      ("15.206", None, _rq.exceptions.ConnectionError("r"))]))
+    d = c.get("/merchant/autopay/diagnostic?plan_check=1", headers=HA).json()["plan_check"][0]
+    assert d["verdict"] == "not_found_in_current_mode" and d["razorpay_http"] == 400 and d["cached_mode"] == "TEST" and d["current_key_mode"] == "LIVE"
+    assert [a["answered_by_razorpay"] for a in d["attempts"]] == [True, False, False]
+    assert fake.razorpay_plans.count_documents({}) == 1 and fake.razorpay_plans.find_one({})["razorpay_plan_id"] == "plan_LIVEPLAN123456"
+
+
+def test_plan_check_other_verdicts_and_authorisation(world, monkeypatch):
+    plan_doc()
+    assert c.get("/merchant/autopay/diagnostic?plan_check=1", headers=HA).status_code == 404            # nobody authorised
+    authorise(monkeypatch)
+    real_transport(monkeypatch, Wire([("api.razorpay.com", None, _Resp(401, {"error": {"code": "BAD_REQUEST_ERROR", "description": "Authentication failed"}}))]
+                                     + [("13.235", None, _rq.exceptions.ConnectionError("r")), ("15.206", None, _rq.exceptions.ConnectionError("r"))]))
+    assert c.get("/merchant/autopay/diagnostic?plan_check=1", headers=HA).json()["plan_check"][0]["verdict"] == "auth_failed"
+    real_transport(monkeypatch, Wire([("api.razorpay.com", None, _rq.exceptions.ReadTimeout("t")), ("13.235", None, _rq.exceptions.ConnectionError("r")),
+                                      ("15.206", None, _rq.exceptions.ConnectionError("r"))]))
+    assert c.get("/merchant/autopay/diagnostic?plan_check=1", headers=HA).json()["plan_check"][0]["verdict"] == "inconclusive"
+    plan_doc(pid="not a plan id/../x")
+    row = c.get("/merchant/autopay/diagnostic?plan_check=1", headers=HA).json()["plan_check"][0]
+    assert row["verdict"] == "invalid_cached_id"                                                          # never put into a URL
+
+
+def test_the_probe_lists_its_attempts_too(world, monkeypatch):
+    authorise(monkeypatch)
+    real_transport(monkeypatch, Wire([("api.razorpay.com", None, _Resp(200, {"items": []}))]))
+    p = c.get("/merchant/autopay/diagnostic?probe=1", headers=HA).json()["probe"]
+    assert p["ok"] is True and p["attempts"] == [{"target": "dns", "ok": True, "http": 200, "ms": p["attempts"][0]["ms"]}]

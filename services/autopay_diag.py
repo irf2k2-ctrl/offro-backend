@@ -132,3 +132,39 @@ def build_diag(*, corr, stage, code, http, description="", key_id=None, outcome=
         if v is not None:
             d[k] = sanitize(v, 240) if isinstance(v, str) else v
     return d
+
+
+# ── per-attempt tracing of the Razorpay transport (diagnostic copy of routers.merchant_app._razorpay_request) ───────────
+import time as _time
+
+
+def traced_request(req_fn, host, ips, method, path, auth, json_data, trace, timeout=8):
+    """BEHAVIOURALLY IDENTICAL to routers.merchant_app._razorpay_request (same three URLs in the same order, same arguments, same 'try the
+    next one on ANY exception', same 'raise the last error' at the end) - the ONLY addition is that every attempt is recorded in [trace]:
+    which target (dns / ip1 / ip2), whether Razorpay answered, its HTTP status and PUBLIC error code / description, the exception class
+    and the duration. Nothing sensitive is recorded (no URL, header, body or credential)."""
+    urls = [("dns", f"https://{host}{path}"), ("ip1", f"https://{ips[0]}{path}"), ("ip2", f"https://{ips[1]}{path}")]
+    last_err = None
+    for name, url in urls:
+        t0 = _time.monotonic()
+        try:
+            if name != "dns":
+                resp = req_fn(method, url, auth=auth, json=json_data, headers={"Host": host}, timeout=timeout, verify=False)
+            else:
+                resp = req_fn(method, url, auth=auth, json=json_data, timeout=timeout)
+            resp.raise_for_status()
+            trace.append({"target": name, "ok": True, "http": getattr(resp, "status_code", None), "ms": int((_time.monotonic() - t0) * 1000)})
+            return resp
+        except Exception as e:
+            c = classify(e)
+            trace.append({"target": name, "ok": False, "http": c["razorpay_http"], "code": c["code"], "outcome": c["outcome"],
+                          "razorpay_code": c["razorpay_code"], "razorpay_description": c["razorpay_description"], "exception": c["exception"],
+                          "answered_by_razorpay": c["razorpay_http"] is not None, "ms": int((_time.monotonic() - t0) * 1000)})
+            last_err = e
+            continue
+    raise last_err
+
+
+def first_razorpay_answer(trace):
+    """The first attempt in which Razorpay itself ANSWERED with an HTTP error (the real reason), else None."""
+    return next((a for a in trace or [] if not a.get("ok") and a.get("answered_by_razorpay")), None)

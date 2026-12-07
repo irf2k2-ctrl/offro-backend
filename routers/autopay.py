@@ -10,6 +10,7 @@ Pay Once (/merchant/subscribe, /merchant/subscribe/verify) is not touched."""
 import contextvars
 import functools
 import json
+import re
 from datetime import datetime, timedelta
 
 from bson import ObjectId
@@ -47,11 +48,25 @@ def _keys():
     return _MA.RAZORPAY_KEY_ID, _MA.RAZORPAY_KEY_SECRET
 
 
+_ORIG_TRANSPORT = _MA._razorpay_request
+
+
 def _rzp(method, path, body=None):
     kid, ksec = _keys()
     if not (kid and ksec):
         raise HTTPException(503, "Payment gateway is not configured.")
-    return _MA._razorpay_request(method, path, auth=(kid, ksec), json_data=body).json()
+    if _MA._razorpay_request is not _ORIG_TRANSPORT:          # a test / stub replaced the transport: use it exactly as before
+        return _MA._razorpay_request(method, path, auth=(kid, ksec), json_data=body).json()
+    # Same transport behaviour as routers.merchant_app._razorpay_request, plus a per-attempt trace (diagnostics only).
+    trace = []
+    try:
+        return AD.traced_request(_MA._req_module.request, _MA._RZP_HOST, _MA._RZP_IPS, method, path, (kid, ksec), body, trace).json()
+    finally:
+        r = _REQ.get()
+        if r is not None:
+            calls = r.setdefault("calls", [])
+            calls.append({"op": method + " " + AD.sanitize(path.split("?")[0], 80), "attempts": trace})
+            del calls[:-10]
 
 
 def _india_inr(m) -> bool:
@@ -120,7 +135,7 @@ def _eligibility(m, kid, ksec):
 
 
 @merchant_router.get("/autopay/diagnostic")
-def autopay_diagnostic(store_id: str = "", probe: int = 0, m=Depends(get_merchant)):
+def autopay_diagnostic(store_id: str = "", probe: int = 0, plan_check: int = 0, m=Depends(get_merchant)):
     """Read-only environment / configuration / state report for authorised testers (404 for everyone else). `probe=1` makes ONE read-only
     GET to Razorpay (list plans, count 1) to prove the credentials, TLS and Subscriptions capability - it creates and changes nothing."""
     mid = _mid(m)
@@ -154,8 +169,46 @@ def autopay_diagnostic(store_id: str = "", probe: int = 0, m=Depends(get_merchan
             c = AD.classify(e)
             out["probe"] = {"ok": False, "code": c["code"], "outcome": c["outcome"], "razorpay_http": c["razorpay_http"], "razorpay_code": c["razorpay_code"],
                             "razorpay_description": c["razorpay_description"], "exception": c["exception"]}
+        calls = (_REQ.get() or {}).get("calls") or []
+        if calls:
+            out["probe"]["attempts"] = calls[-1]["attempts"]
         _alog("DIAG", outcome="probe", probe=out["probe"], mode=out["mode"])
+    if plan_check:
+        out["plan_check"] = _plan_check(kid)
+        _alog("DIAG", outcome="plan_check", results=[{k: v for k, v in r.items() if k != "plan"} for r in out["plan_check"]], mode=out["mode"])
     return out
+
+
+def _plan_check(kid):
+    """READ-ONLY: asks Razorpay (GET /v1/plans/<id>) whether each cached plan id exists under the CURRENT key (Test or Live). Creates, changes
+    and deletes nothing at Razorpay and nothing in the database."""
+    cur, res = AD.mode(kid), []
+    for d in db.razorpay_plans.find({}).sort("created_at", -1).limit(5):
+        pid = d.get("razorpay_plan_id")
+        row = {"plan_id": AD.mask_id(pid), "cached_mode": d.get("mode") or "unrecorded", "cached_amount_paise": d.get("amount_paise"), "current_key_mode": cur,
+               "created_at": str(d.get("created_at"))[:19] if d.get("created_at") else None}
+        if not (isinstance(pid, str) and re.match(r"^plan_[A-Za-z0-9]{6,30}$", pid)):
+            row.update(verdict="invalid_cached_id", attempts=[])
+            res.append(row)
+            continue
+        try:
+            p = _rzp("GET", f"/v1/plans/{pid}") or {}
+            item = p.get("item") or {}
+            row.update(verdict="exists_in_current_mode", razorpay_http=200, period=p.get("period"), interval=p.get("interval"), amount_paise=item.get("amount"),
+                       currency=item.get("currency"), matches_cached_amount=(item.get("amount") == d.get("amount_paise")))
+        except Exception as e:
+            c = AD.classify(e)
+            calls = (_REQ.get() or {}).get("calls") or []
+            first = AD.first_razorpay_answer(calls[-1]["attempts"]) if calls else None
+            if first:
+                c = {**c, "code": first["code"], "razorpay_http": first["http"], "razorpay_code": first["razorpay_code"], "razorpay_description": first["razorpay_description"]}
+            verdict = ("not_found_in_current_mode" if c["code"] == "razorpay_id_not_found" else "auth_failed" if c["code"] == "razorpay_auth_failed"
+                       else "capability_denied" if c["code"] == "razorpay_capability_denied" else "inconclusive")
+            row.update(verdict=verdict, code=c["code"], razorpay_http=c["razorpay_http"], razorpay_code=c["razorpay_code"], razorpay_description=c["razorpay_description"])
+        calls = (_REQ.get() or {}).get("calls") or []
+        row["attempts"] = calls[-1]["attempts"] if calls else []
+        res.append(row)
+    return res
 
 
 def _note(**kw):
@@ -168,6 +221,13 @@ def _fail_subscribe(e, stage, plan, kid, cached):
     """Why AutoPay could not start. The app / customer still gets the same generic 502 text; the structured detail goes to the log and,
     for an authorised diagnostic caller, into the response's `diag` block. Safe by construction (AD.classify / AD.sanitize)."""
     c = AD.classify(e)
+    calls = (_REQ.get() or {}).get("calls") or []
+    attempts = calls[-1]["attempts"] if calls else []
+    first = AD.first_razorpay_answer(attempts)
+    final_code = c["code"]
+    if first:      # Razorpay ANSWERED on an earlier attempt: that answer is the real reason; later connection errors are only fallback noise
+        c = {**c, "code": first["code"], "outcome": first["outcome"], "razorpay_http": first["http"], "razorpay_code": first["razorpay_code"],
+             "razorpay_description": first["razorpay_description"]}
     cached_mode = (cached or {}).get("mode") or ("unrecorded" if cached else None)
     cur = AD.mode(kid)
     hint = None
@@ -177,9 +237,11 @@ def _fail_subscribe(e, stage, plan, kid, cached):
     st = "subscribe_" + stage
     _note(stage=st, code=c["code"], outcome=c["outcome"], http=502, razorpay_http=c["razorpay_http"], razorpay_code=c["razorpay_code"],
           razorpay_description=c["razorpay_description"], exception=c["exception"], plan_source="cached" if cached else "new",
+          attempts=attempts, final_attempt_code=final_code, first_error=(attempts[0] if attempts else None),
           plan_cache_mode=cached_mode, plan_id=AD.mask_id((cached or {}).get("razorpay_plan_id")), hint=hint)
     _alog("SUBSCRIBE", outcome=c["outcome"], stage=st, code=c["code"], plan=plan, exc=c["exception"], http=502, razorpay_http=c["razorpay_http"],
           rzp_code=c["razorpay_code"], rzp_description=c["razorpay_description"], mode=cur, plan_cached=bool(cached), plan_cache_mode=cached_mode,
+          attempts=attempts, final_attempt_code=final_code,
           plan_id=AD.mask_id((cached or {}).get("razorpay_plan_id")))
 
 
@@ -194,7 +256,8 @@ def _diag_block(m, status, detail=None):
     corr = r.pop("corr", _CORR.get())
     r.pop("http", None)
     return AD.build_diag(corr=corr, stage=stage, code=code, http=status, description=detail if isinstance(detail, str) else "", key_id=kid,
-                         outcome=outcome, extra={k: v for k, v in r.items() if k in ("razorpay_http", "razorpay_code", "razorpay_description", "exception", "plan_source", "plan_cache_mode", "plan_id", "hint", "reason", "paid_via")})
+                         outcome=outcome, extra={k: v for k, v in r.items() if k in ("razorpay_http", "razorpay_code", "razorpay_description", "exception", "plan_source", "plan_cache_mode", "plan_id", "hint", "reason", "paid_via",
+                                                                  "attempts", "first_error", "final_attempt_code")})
 
 
 def _diagnosable(stage):
