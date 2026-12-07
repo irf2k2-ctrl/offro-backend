@@ -8445,6 +8445,10 @@ function renderAccountDetailHTML(d) {
               const approveBtn = (s.status==='waiting_approval'||s.status==='draft'&&s.subscription)
                 ? `<button class="btn-approve" onclick="approveStore('${_secJs(s.store_id)}')">✓ Approve</button>`
                 : '';
+              const ap = s.autopay || {status:'inactive', can_cancel:false};
+              const apActive = ap.status === 'active';
+              const apHtml = `<div style="font-size:11px;margin-top:${approveBtn?'6':'0'}px;">AutoPay: <strong style="color:${apActive?'#1a6640':'#888'};">${apActive?'Active':'Inactive'}</strong>${ap.cancel_pending?' <span style="color:#e67e22;">(cancellation pending)</span>':''}</div>`
+                + (apActive && ap.can_cancel ? `<button class="btn btn-sm btn-outline-danger" style="font-size:11px;padding:1px 8px;margin-top:4px;" onclick="adminCancelAutopay(this,'${_secJs(d.account_id)}','${_secJs(s.store_id)}','${_secJs(d.full_name||'')}')">Cancel AutoPay</button>` : '');
               return `<tr>
                 <td><strong>${escHtml(s.store_name||'—')}</strong></td>
                 <td>${escHtml(s.category||'—')}</td>
@@ -8452,7 +8456,7 @@ function renderAccountDetailHTML(d) {
                 <td><span style="background:${stColor};color:#fff;border-radius:5px;padding:2px 7px;font-size:11px;">${escHtml(stLabel)}</span></td>
                 <td>${s.product_count||0}</td>
                 <td>${subHtml}</td>
-                <td>${approveBtn}</td>
+                <td>${approveBtn}${apHtml}</td>
               </tr>`;
             }).join('')}
           </tbody>
@@ -8475,6 +8479,24 @@ function renderAccountDetailHTML(d) {
     ` : ''}
 
   </div>`;
+}
+
+// Accounts -> View -> Stores -> Action: cancel ONE store's AutoPay mandate (future automatic payments only; the purchase, invoice and payment are untouched).
+// The status shown afterwards is whatever the server reports when the account is reloaded - never assumed locally.
+async function adminCancelAutopay(btn, accountId, storeId, name) {
+  if (btn.disabled) return;
+  if (!confirm('Cancel AutoPay for this store?\n\nOnly future automatic payments are stopped. The current purchase, validity, invoice and payment stay as they are.')) return;
+  btn.disabled = true; const label = btn.textContent; btn.textContent = 'Cancelling...';
+  let msg = '', ok = false;
+  try {
+    const r = await fetch(`/admin/accounts/${encodeURIComponent(accountId)}/stores/${encodeURIComponent(storeId)}/autopay/cancel`, {method:'POST', credentials:'include'});
+    let d = {}; try { d = await r.json(); } catch(e) {}
+    if (r.status === 200 && d.status === 'cancelled') ok = true;
+    else if (r.status === 202) msg = 'Cancellation requested but not confirmed yet. AutoPay stays Active until it is confirmed.';
+    else msg = (typeof d.detail === 'string' ? d.detail : (d.detail && d.detail.message)) || ('Could not cancel AutoPay (error ' + r.status + ').');
+  } catch(e) { msg = 'Could not cancel AutoPay: network error. AutoPay is unchanged.'; }
+  await openAccountDetail(accountId, name);          // always re-read the real status from the backend
+  if (!ok && msg) alert(msg);
 }
 
 async function toggleAccountStatus(accountId, currentStatus) {

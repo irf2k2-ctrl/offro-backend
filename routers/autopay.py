@@ -5,6 +5,7 @@
   POST /merchant/autopay/verify               checkout confirmation: signature + server-side fetch from Razorpay
   POST /merchant/autopay/cancel               cancel the mandate (Razorpay + OffrO)
   GET  /merchant/autopay/status               current mandate + any failure / cancellation notice for a store
+  POST /admin/accounts/{account_id}/stores/{store_id}/autopay/cancel   Admin Dashboard (Accounts -> View -> Stores): cancel ONE store's mandate
   POST /webhooks/razorpay                     signed, idempotent Razorpay webhook (the authority for recurring charges)
 Pay Once (/merchant/subscribe, /merchant/subscribe/verify) is not touched."""
 import contextvars
@@ -23,6 +24,7 @@ import routers.merchant_app as _MA
 from services import autopay as AP
 from services import autopay_diag as AD
 from services import country_context as _cc
+from routers.admin import get_current_admin, _check_perm, _guard_account
 
 _CORR = contextvars.ContextVar("autopay_corr", default="-")      # correlation id of the current request (client-supplied or generated)
 _REQ = contextvars.ContextVar("autopay_req", default=None)         # per-request mutable diagnostic scratch (stage, plan source, failure ...)
@@ -41,6 +43,7 @@ merchant_router = APIRouter(prefix="/merchant", tags=["Merchant AutoPay"], depen
 _NON_STORE_KEYS = ("banner_id", "banner_order_id", "product_id", "product_order_id", "booking_id", "appointment_id", "service_id",
                    "daily_service_id", "order_id", "meal_plan_id", "customer_id", "user_id")
 webhook_router = APIRouter(tags=["Razorpay Webhook"])
+admin_router = APIRouter(prefix="/admin", tags=["Admin AutoPay"], dependencies=[Depends(_begin)])
 
 
 def _keys():
@@ -536,8 +539,14 @@ def autopay_cancel(data: dict, m=Depends(get_merchant)):
     md = db.autopay_mandates.find_one({"store_id": store_id, "merchant_id": mid, "status": {"$ne": "abandoned"}}, sort=[("created_at", -1)])
     if not md or md.get("kind", AP.KIND) != AP.KIND:
         raise HTTPException(404, "No AutoPay found for this store.")
+    return _cancel_core(md, store_id, mid, by="merchant")
+
+
+def _cancel_core(md, store_id, mid, by="merchant"):
+    """The ONE cancellation implementation (merchant app and Admin Dashboard). The caller has already proven that `md` is the mandate of this
+    store and merchant. Stops FUTURE automatic payments only: the captured payment, the invoice, the paid period and the store never change."""
     if md.get("status") == "cancelled":
-        _alog("CANCEL", outcome="already_cancelled", http=200, store=_tail(store_id), sub=md.get("razorpay_subscription_id"))
+        _alog("CANCEL", outcome="already_cancelled", http=200, by=by, store=_tail(store_id), sub=md.get("razorpay_subscription_id"))
         return {"ok": True, "status": "cancelled", "already_cancelled": True,
                 "message": "AutoPay is already cancelled. Your current subscription stays active until its end date."}
     if md.get("status") == "completed":
@@ -577,7 +586,7 @@ def autopay_cancel(data: dict, m=Depends(get_merchant)):
     if int(paid_count or 0) == 0 and int(md.get("paid_count", 0) or 0) == 0:
         db.subscriptions.update_one({"_id": md["subscription_row_id"], "status": "pending"}, {"$set": {"status": "cancelled"}})
     _log_tx(mid, "subscription", f"AutoPay cancelled - {md.get('plan')}", amount=0, meta={"store_id": store_id, "autopay": True})
-    _alog("CANCEL", outcome="cancelled", http=200, store=_tail(store_id), sub=md.get("razorpay_subscription_id"))
+    _alog("CANCEL", outcome="cancelled", http=200, by=by, store=_tail(store_id), sub=md.get("razorpay_subscription_id"))
     return {"ok": True, "status": "cancelled",
             "message": "AutoPay cancelled. Your current subscription stays active until its end date."}
 
@@ -629,3 +638,40 @@ async def razorpay_webhook(request: Request):
     AP.finish_event(db, event_id, outcome)
     _alog("WEBHOOK", outcome=outcome, http=200, **wctx)        # e.g. activated / renewed / duplicate / amount_mismatch / authenticated
     return {"ok": True, "outcome": outcome}
+
+
+def _admin_owned_store(a, account_id, store_id):
+    """The store, ONLY if it belongs to this account (the same account/store matching the Accounts -> View modal uses) and the admin may see
+    the account (country / city scope). Anything else is a 404: an admin can never reach another merchant's store through this account."""
+    try:
+        acct = db.accounts.find_one({"_id": ObjectId(account_id)})
+    except Exception:
+        acct = None
+    if not acct:
+        raise HTTPException(404, "Account not found")
+    _guard_account(a, acct)
+    acct_id, mid, phone = str(acct["_id"]), acct.get("merchant_id", ""), acct.get("phone", "")
+    parts = [{"merchant_id": v} for v in dict.fromkeys(x for x in (mid, acct_id) if x)] + ([{"merchant_phone": phone}] if phone else [])
+    try:
+        oid = ObjectId(store_id)
+    except Exception:
+        raise HTTPException(404, "Store not found")
+    if not parts:
+        raise HTTPException(404, "Store not found")
+    st = db.stores.find_one({"$and": [{"_id": oid}, {"$or": parts}]})
+    if not st:
+        raise HTTPException(404, "Store not found")
+    return st
+
+
+@admin_router.post("/accounts/{account_id}/stores/{store_id}/autopay/cancel")
+def admin_autopay_cancel(account_id: str, store_id: str, a=Depends(get_current_admin)):
+    """Admin Dashboard: cancel the AutoPay mandate of ONE store of this account. Same logic as the merchant's own cancel (Razorpay-verified,
+    single-flight, idempotent); stops future automatic payments only. Needs an authenticated dashboard user with Accounts -> edit."""
+    _check_perm(a, "Accounts", "edit")
+    st = _admin_owned_store(a, account_id, store_id)
+    owner = st.get("merchant_id", "")
+    md = db.autopay_mandates.find_one({"store_id": store_id, "merchant_id": owner, "status": {"$ne": "abandoned"}}, sort=[("created_at", -1)])
+    if not owner or not md or md.get("kind", AP.KIND) != AP.KIND:
+        raise HTTPException(404, "No AutoPay found for this store.")
+    return _cancel_core(md, store_id, owner, by="admin")

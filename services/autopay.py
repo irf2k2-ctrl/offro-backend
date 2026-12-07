@@ -23,6 +23,7 @@ and a PAID invoice of THAT subscription whose payment_id is this payment. A paym
 SCOPE: Store subscriptions only (KIND). Banners, products, bookings, daily services and customer meal plans never reach this module.
 """
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -42,6 +43,8 @@ PLAN_CYCLES = {
     "12months": ("yearly", 1, 10),
 }
 PLAN_DAYS = {"1month": 30, "3months": 90, "6months": 180, "12months": 365}   # same as routers/merchant_app.plan_days
+PLAN_MONTHS = {"1month": 1, "3months": 3, "6months": 6, "12months": 12}   # billing cycle length in CALENDAR months (what Razorpay charges by)
+RENEW_LAG_DAYS = 7      # a renewal that lands up to this many days after the previous end still continues it (no gap); later = starts today
 KIND = "store_subscription"            # the ONLY thing AutoPay may pay for
 MAX_UPI_AUTOPAY_PAISE = 1_500_000      # UPI AutoPay debits above INR 15,000 need extra authentication on every debit
 LIVE_STATES = ("authenticated", "active", "pending")      # a mandate in one of these blocks a second AutoPay for the same store
@@ -334,6 +337,52 @@ def notify(db, mandate: dict, kind: str, push=None) -> None:
         pass
 
 
+# ── renewal validity: calendar months (AutoPay renewals ONLY; Pay Once keeps plan_days) ─────────────────────────────
+def add_months(d: datetime, months: int, day: Optional[int] = None) -> datetime:
+    """Calendar-month arithmetic at midnight: clips to the month's last day (31 Jan + 1 month = 28/29 Feb), never overflows into the next month.
+    [day] pins the day-of-month (still clipped) - used to stay on the billing day instead of drifting after a short month."""
+    y, m0 = divmod(d.year * 12 + (d.month - 1) + int(months), 12)
+    m = m0 + 1
+    return datetime(y, m, min(int(day or d.day), calendar.monthrange(y, m)[1]))
+
+
+def autopay_renewal_period(prev_end: Optional[datetime], today: datetime, plan: str, anchor_day: Optional[int] = None):
+    """(start, end) of the period one successful AutoPay renewal buys.
+    - previous period still running, or ended at most RENEW_LAG_DAYS ago: the new period CONTINUES it (start = previous end) -> no gap, no overlap;
+    - ended longer ago: it starts today (the store really was uncovered).
+    End = start + the plan's calendar months, snapped to the billing day-of-month (anchor_day) when that is within 3 days, so 31 Jan -> 28 Feb ->
+    31 Mar -> 30 Apr does not drift to the 28th."""
+    n = PLAN_MONTHS[plan]
+    today = datetime(today.year, today.month, today.day)
+    if prev_end is not None and datetime(prev_end.year, prev_end.month, prev_end.day) >= today - timedelta(days=RENEW_LAG_DAYS):
+        start = datetime(prev_end.year, prev_end.month, prev_end.day)
+        end = add_months(start, n)
+        if anchor_day:
+            snapped = add_months(start, n, anchor_day)
+            if abs((snapped - end).days) <= 3:
+                end = snapped
+    else:
+        start = today
+        end = add_months(start, n)
+    return start, end
+
+
+def _anchor_day(db, mandate) -> Optional[int]:
+    """The billing day-of-month = the day the FIRST paid period started on."""
+    row = db.subscriptions.find_one({"_id": mandate.get("subscription_row_id")}) or {}
+    d = row.get("from_date")
+    return d.day if isinstance(d, datetime) else None
+
+
+def _cycle_end_from_razorpay(raw) -> Optional[datetime]:
+    """Razorpay's own end of the current billing cycle (epoch seconds, subscription entity `current_end`) as an IST date - AUDIT ONLY."""
+    try:
+        n = datetime.utcfromtimestamp(int(raw)) + timedelta(hours=5, minutes=30)
+        return datetime(n.year, n.month, n.day)
+    except Exception:
+        return None
+
+
 # ── charges ──────────────────────────────────────────────────────────────────
 def _activate_first(db, mandate, row, payment_id, log_tx, rzp_invoice_id=None):
     """First paid cycle: SAME business rule as Pay Once - the store goes to 'waiting_approval' for the admin."""
@@ -367,7 +416,7 @@ def _invoice(db, row, mandate, payment_id, invoice_no, store_name, from_date, en
             raise
 
 
-def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, source: str, rzp_invoice_id=None) -> str:
+def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, source: str, rzp_invoice_id=None, cycle_end=None) -> str:
     """Record ONE successful Razorpay charge exactly once. -> 'activated' | 'renewed' | 'duplicate' | 'amount_mismatch'."""
     if not payment_id:
         return "ignored"
@@ -399,15 +448,17 @@ def apply_charge(db, mandate: dict, payment_id: str, amount_paise: int, log_tx, 
         from services import store_status as _ss
         prev_end = _ss.store_effective_end(db, store) if store else None
         today = _today_ist()
-        start = prev_end if (prev_end is not None and prev_end >= today) else today
-        end = start + timedelta(days=PLAN_DAYS[mandate["plan"]])
+        start, end = autopay_renewal_period(prev_end, today, mandate["plan"], _anchor_day(db, mandate))      # calendar months, no gap, month-end safe
+        rzp_end = _cycle_end_from_razorpay(cycle_end)
         doc = {"store_id": str(mandate["store_id"]), "merchant_id": mandate["merchant_id"], "plan": mandate["plan"], "from_date": start,
                "end_date": end, "price": mandate["price"], "gst": mandate["gst"], "gst_percent": mandate["gst_percent"],
                "total": mandate["total"], "final_amount": mandate["price"], "original_amount": mandate["price"], "discount_code": "",
                "discount_amount": 0, "status": "paid", "pay_mode": "autopay", "renewal": True, "razorpay_order_id": None,
                "razorpay_subscription_id": mandate["razorpay_subscription_id"], "razorpay_payment_id": payment_id, "razorpay_invoice_id": rzp_invoice_id,
                "paid_at": datetime.utcnow(), "paid_via": source, "created_at": datetime.utcnow(),
-               "currency_code": "INR", "currency_symbol": "₹", "tax_label": "GST"}
+               "currency_code": "INR", "currency_symbol": "₹", "tax_label": "GST",
+               "validity_method": "calendar_months", "razorpay_cycle_end": rzp_end,
+               "razorpay_cycle_end_diff_days": (rzp_end - end).days if rzp_end else None}
         try:
             up = db.subscriptions.update_one({"razorpay_payment_id": payment_id}, {"$setOnInsert": doc}, upsert=True)
         except Exception as e:
@@ -493,7 +544,8 @@ def handle_event(db, payload: dict, log_tx, push=None) -> str:
         if inv and (inv.get("payment_id") not in (None, pay.get("id")) or inv.get("subscription_id") not in (None, sid)
                     or str(inv.get("status") or "paid") != "paid"):
             return "invoice_mismatch"                          # the signed payload itself is inconsistent: apply nothing
-        out = apply_charge(db, mandate, pay.get("id"), pay.get("amount"), log_tx, "webhook", inv.get("id") or pay.get("invoice_id"))
+        out = apply_charge(db, mandate, pay.get("id"), pay.get("amount"), log_tx, "webhook", inv.get("id") or pay.get("invoice_id"),
+                           cycle_end=sub.get("current_end"))
         if out in ("activated", "renewed"):
             db.autopay_mandates.update_one({"_id": mandate["_id"]}, {"$set": {"next_charge_at": sub.get("charge_at")}})
         return out
@@ -600,3 +652,15 @@ def cancel_at_razorpay(rzp, sid: str):
     if err is None:
         return "pending", sub.get("paid_count")          # accepted but Razorpay does not show 'cancelled' yet: never reported as cancelled
     raise RuntimeError("cancel_failed")
+
+
+def store_autopay(db, store):
+    """AutoPay state of ONE store for the Admin Dashboard: matched on the store id AND the store's owning merchant, so another merchant's
+    mandate can never show here. 'Active' = a live mandate whose first payment has been recorded; everything else (none, cancelled,
+    completed, halted, never paid) is 'Inactive'. Read-only."""
+    sid, owner = str(store.get("_id")), store.get("merchant_id") or ""
+    md = db.autopay_mandates.find_one({"store_id": sid, "merchant_id": owner, "status": {"$ne": "abandoned"}}, sort=[("created_at", -1)]) if owner else None
+    if not md or md.get("kind", KIND) != KIND:
+        return {"status": "inactive", "can_cancel": False, "cancel_pending": False}
+    active = md.get("status") in LIVE_STATES and int(md.get("paid_count", 0) or 0) >= 1
+    return {"status": "active" if active else "inactive", "can_cancel": active, "cancel_pending": bool(active and md.get("cancel_pending_at"))}

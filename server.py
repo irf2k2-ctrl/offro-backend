@@ -44,6 +44,7 @@ app.include_router(collaborations.influencer_router)  # /influencer/opportunitie
 app.include_router(popup_campaigns.router)
 app.include_router(webhook.router)          # WhatsApp Cloud API webhook — no prefix
 app.include_router(autopay.merchant_router)  # /merchant/autopay/* (Razorpay UPI AutoPay, India)
+app.include_router(autopay.admin_router)    # POST /admin/accounts/{id}/stores/{id}/autopay/cancel (Admin Dashboard)
 app.include_router(autopay.webhook_router)   # POST /webhooks/razorpay (signed, idempotent)
 app.include_router(wa_chat.router, prefix="/admin")  # WhatsApp Live Chat admin API
 app.include_router(wa_template_test.router, prefix="/admin")  # single-recipient template TEST (off unless WHATSAPP_TEMPLATE_TEST_ENABLED=1)

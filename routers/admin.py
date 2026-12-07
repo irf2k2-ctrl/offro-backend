@@ -1120,6 +1120,15 @@ def fix_account_roles(a=Depends(get_current_admin)):
     }
 
 
+def _store_autopay(st):
+    """Per-store AutoPay status for the Accounts -> View Stores table (read-only; a failure here never breaks the account view)."""
+    try:
+        from services import autopay as _ap
+        return _ap.store_autopay(db, st)
+    except Exception:
+        return {"status": "inactive", "can_cancel": False, "cancel_pending": False}
+
+
 @router.get("/accounts/{account_id}")
 def get_account_detail(account_id: str, a=Depends(get_current_admin)):
     """Full account detail from unified accounts collection."""
@@ -1231,6 +1240,7 @@ def get_account_detail(account_id: str, a=Depends(get_current_admin)):
                 "plan":     paid_sub_for_store.get("plan","") if paid_sub_for_store else "",
                 "end_date": str(paid_sub_for_store.get("end_date",""))[:10] if paid_sub_for_store else "",
             } if paid_sub_for_store else None,
+            "autopay": _store_autopay(st),
         })
 
     return {

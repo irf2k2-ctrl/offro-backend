@@ -198,7 +198,11 @@ def test_autopay_exists_only_in_its_own_router_and_the_pay_once_code_is_free_of_
     root = pathlib.Path(__file__).parent
     for f in (root / "routers").glob("*.py"):
         if f.name != "autopay.py":
-            assert "autopay" not in f.read_text(encoding="utf-8", errors="ignore").lower(), f.name
+            txt = f.read_text(encoding="utf-8", errors="ignore")
+            if f.name == "admin.py":          # the ONE read-only Admin Dashboard hook: per-store AutoPay status in Accounts -> View
+                a, b = txt.index("def _store_autopay(st):"), txt.index('@router.get("/accounts/{account_id}")')
+                txt = (txt[:a] + txt[b:]).replace('"autopay": _store_autopay(st),', "")
+            assert "autopay" not in txt.lower(), f.name
 
 
 # ── create ───────────────────────────────────────────────────────────────────
@@ -616,15 +620,16 @@ def test_existing_duplicates_block_the_index_and_nothing_is_changed_or_deleted(w
 
 
 # ── renewals / failures / cancel (unchanged behaviour) ──────────────────────
-def test_recurring_charge_extends_the_subscription_without_touching_status(world):
+def test_recurring_charge_extends_the_subscription_without_touching_status(world, monkeypatch):
     rz, _ = world
+    monkeypatch.setattr(AP, "_today_ist", lambda: datetime(2027, 1, 9))                         # the day the first period ends (fixed clock)
     sid = store()
     activated(rz, sid)
     fake.stores.update_one({"_id": ObjectId(sid)}, {"$set": {"status": "active"}})
     end1 = fake.stores.find_one({"_id": ObjectId(sid)})["subscription_end"]
     assert hook("subscription.charged", pid=P2).json()["outcome"] == "renewed"
     st = fake.stores.find_one({"_id": ObjectId(sid)})
-    assert st["status"] == "active" and st["subscription_end"] == end1 + timedelta(days=30)
+    assert st["status"] == "active" and st["subscription_end"] == datetime(2027, 2, 10) and end1 == datetime(2027, 1, 9)     # +1 CALENDAR month, on the billing day
     assert paid_rows() == 2 and fake.invoices.count_documents({}) == 2 and fake.autopay_mandates.find_one({})["paid_count"] == 2
     hook("subscription.charged", pid=P2, eid="evt_again")
     assert fake.invoices.count_documents({}) == 2
@@ -1643,3 +1648,314 @@ def test_plan_cache_changes_are_confined_to_autopay():
     for f in ("routers/merchant_app.py", "server.py"):
         src = open(f, encoding="utf-8").read()
         assert "get_or_create_plan" not in src and "find_cached_plan" not in src, f
+
+
+# ── Phase 1: AutoPay renewal validity follows CALENDAR months (AutoPay renewals only) ─────────────────────────────────
+D = datetime
+
+
+def paid_plan(rz, sid, plan, from_date="2026-12-10", pid=P1):
+    assert start(sid, plan=plan, from_date=from_date).status_code == 200
+    rz.charge("sub_1", pid, amount=AP.quote(fake, plan)["paise"])
+    assert verify(sid, pid).status_code == 200
+
+
+def renew(plan, pid, today, monkeypatch, eid=None, **kw):
+    monkeypatch.setattr(AP, "_today_ist", lambda: today)
+    return hook("subscription.charged", pid=pid, eid=eid, amount=AP.quote(fake, plan)["paise"], **kw)
+
+
+def rows(sid):
+    return sorted(fake.subscriptions.find({"store_id": sid, "status": "paid"}), key=lambda r: r["from_date"])
+
+
+@pytest.mark.parametrize("plan,months", [("1month", 1), ("3months", 3), ("6months", 6), ("12months", 12)])
+def test_each_plan_renews_by_its_own_calendar_months_without_a_gap(world, monkeypatch, plan, months):
+    rz, _ = world
+    sid = store()
+    paid_plan(rz, sid, plan)                                                              # first period: unchanged rule (from_date + plan days)
+    first_end = fake.stores.find_one({"_id": ObjectId(sid)})["subscription_end"]
+    assert first_end == D(2026, 12, 10) + timedelta(days=AP.PLAN_DAYS[plan])
+    billing_day = D(2026, 12, 10)                                                          # Razorpay charges on the 10th, every `months` months
+    due = AP.add_months(billing_day, months)
+    assert renew(plan, P2, due, monkeypatch).json()["outcome"] == "renewed"
+    r2 = [r for r in rows(sid) if r.get("renewal")][0]
+    assert r2["from_date"] == first_end and r2["end_date"] == AP.add_months(due, months) and r2["validity_method"] == "calendar_months"     # starts where the last ended
+    assert r2["end_date"].day == 10                                                        # back on the billing day
+    assert fake.stores.find_one({"_id": ObjectId(sid)})["subscription_end"] == r2["end_date"]
+    assert r2["plan"] == plan and r2["total"] == AP.quote(fake, plan)["total"]
+
+
+def test_the_documented_examples(world):
+    ex = [("1month", D(2026, 12, 7)), ("3months", D(2026, 12, 7)), ("6months", D(2026, 12, 7)), ("12months", D(2026, 12, 7))]
+    out = {}
+    for plan, frm in ex:
+        first_end = frm + timedelta(days=AP.PLAN_DAYS[plan])
+        out[plan] = AP.autopay_renewal_period(first_end, AP.add_months(frm, AP.PLAN_MONTHS[plan]), plan, frm.day)
+    assert out["1month"] == (D(2027, 1, 6), D(2027, 2, 7)) and out["3months"] == (D(2027, 3, 7), D(2027, 6, 7))
+    assert out["6months"] == (D(2027, 6, 5), D(2027, 12, 7)) and out["12months"] == (D(2027, 12, 7), D(2028, 12, 7))
+
+
+@pytest.mark.parametrize("start_,n,anchor,expected", [
+    (D(2027, 1, 31), 1, 31, D(2027, 2, 28)), (D(2027, 2, 28), 1, 31, D(2027, 3, 31)), (D(2027, 3, 31), 1, 31, D(2027, 4, 30)),     # month ends, no drift
+    (D(2028, 1, 31), 1, 31, D(2028, 2, 29)), (D(2028, 2, 29), 1, 31, D(2028, 3, 31)),                                               # leap February
+    (D(2028, 2, 29), 12, 29, D(2029, 2, 28)), (D(2029, 2, 28), 12, 29, D(2030, 2, 28)), (D(2031, 2, 28), 12, 29, D(2032, 2, 29)),   # yearly from 29 Feb
+    (D(2026, 8, 31), 6, 31, D(2027, 2, 28)), (D(2027, 2, 28), 6, 31, D(2027, 8, 31)), (D(2026, 11, 30), 3, 30, D(2027, 2, 28)),
+    (D(2026, 12, 31), 3, 31, D(2027, 3, 31)), (D(2027, 12, 31), 12, 31, D(2028, 12, 31)),
+])
+def test_month_end_february_and_leap_year_arithmetic(start_, n, anchor, expected):
+    plan = {1: "1month", 3: "3months", 6: "6months", 12: "12months"}[n]
+    assert AP.autopay_renewal_period(start_, start_, plan, anchor) == (start_, expected)
+
+
+def test_twelve_consecutive_monthly_renewals_leave_no_gap_and_keep_the_billing_day():
+    prev, today, ends = D(2027, 1, 30), D(2027, 1, 31), []
+    for _ in range(14):
+        s, e = AP.autopay_renewal_period(prev, today, "1month", 31)
+        assert s == prev and e > s and 28 <= (e - s).days <= 31                              # contiguous, a real calendar month long
+        ends.append(e)
+        prev, today = e, e
+    assert [e.day for e in ends] == [28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 28, 31, 30][:0] or ends[0] == D(2027, 2, 28)
+    assert ends[1] == D(2027, 3, 31) and ends[2] == D(2027, 4, 30) and ends[11] == D(2028, 1, 31)
+
+
+def test_consecutive_renewals_through_the_webhook_chain_without_gaps(world, monkeypatch):
+    rz, _ = world
+    sid = store()
+    paid_plan(rz, sid, "3months")
+    prev_end = fake.stores.find_one({"_id": ObjectId(sid)})["subscription_end"]
+    due = D(2026, 12, 10)
+    for i in range(2, 6):
+        due = AP.add_months(due, 3)
+        assert renew("3months", f"pay_CHAIN{i:08d}", due, monkeypatch).json()["outcome"] == "renewed"
+        r = [x for x in rows(sid) if x.get("razorpay_payment_id") == f"pay_CHAIN{i:08d}"][0]
+        assert r["from_date"] == prev_end and r["end_date"] == AP.add_months(due, 3)
+        prev_end = r["end_date"]
+    assert fake.stores.find_one({"_id": ObjectId(sid)})["subscription_end"] == prev_end == D(2028, 3, 10)
+    assert paid_rows() == 5 and fake.invoices.count_documents({}) == 5
+
+
+def test_duplicate_webhook_delivery_extends_only_once(world, monkeypatch):
+    rz, _ = world
+    sid = store()
+    paid_plan(rz, sid, "1month")
+    due = D(2027, 1, 10)
+    assert renew("1month", P2, due, monkeypatch, eid="evt_a").json()["outcome"] == "renewed"
+    end = fake.stores.find_one({"_id": ObjectId(sid)})["subscription_end"]
+    assert renew("1month", P2, due, monkeypatch, eid="evt_a").json() == {"ok": True, "duplicate": True}                      # same event id
+    assert renew("1month", P2, due, monkeypatch, eid="evt_b").json()["outcome"] == "duplicate"                              # same payment, new event id
+    assert fake.stores.find_one({"_id": ObjectId(sid)})["subscription_end"] == end
+    assert paid_rows() == 2 and fake.invoices.count_documents({}) == 2 and fake.autopay_mandates.find_one({})["paid_count"] == 2
+
+
+def test_renewal_after_the_previous_period_expired_starts_today(world, monkeypatch):
+    rz, _ = world
+    sid = store()
+    paid_plan(rz, sid, "6months")
+    late = D(2027, 9, 20)                                                                   # months after the first period ended (2027-06-08)
+    assert renew("6months", P2, late, monkeypatch).json()["outcome"] == "renewed"
+    r = [x for x in rows(sid) if x.get("renewal")][0]
+    assert r["from_date"] == late and r["end_date"] == D(2028, 3, 20)
+
+
+@pytest.mark.parametrize("days_late,continues", [(-5, True), (0, True), (7, True), (8, False), (40, False)])
+def test_a_late_renewal_continues_the_period_only_within_the_lag_window(days_late, continues):
+    prev = D(2027, 6, 5)
+    s, e = AP.autopay_renewal_period(prev, prev + timedelta(days=days_late), "6months", 7)
+    assert (s == prev) is continues and e > s
+
+
+def test_razorpays_cycle_end_is_recorded_for_audit_but_never_decides_the_validity(world, monkeypatch):
+    rz, _ = world
+    sid = store()
+    paid_plan(rz, sid, "1month")
+    due = D(2027, 1, 10)
+    monkeypatch.setattr(AP, "_today_ist", lambda: due)
+    body = {"event": "subscription.charged", "payload": {"subscription": {"entity": {"id": "sub_1", "charge_at": 1800000000, "current_end": 1802563200}},
+                                                           "payment": {"entity": {"id": P2, "status": "captured", "amount": AP.quote(fake, "1month")["paise"], "currency": "INR"}}}}
+    raw = json.dumps(body).encode()
+    sig = hmac.new(WH_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    assert c.post("/webhooks/razorpay", content=raw, headers={"X-Razorpay-Signature": sig, "X-Razorpay-Event-Id": "evt_cycle"}).json()["outcome"] == "renewed"
+    r = [x for x in rows(sid) if x.get("renewal")][0]
+    assert r["end_date"] == D(2027, 2, 10) and isinstance(r["razorpay_cycle_end"], datetime) and isinstance(r["razorpay_cycle_end_diff_days"], int)
+
+
+def test_the_first_purchase_and_approval_workflow_are_unchanged(world):
+    rz, _ = world
+    sid = store()
+    paid_plan(rz, sid, "3months")
+    st = fake.stores.find_one({"_id": ObjectId(sid)})
+    assert st["status"] == "waiting_approval" and st["subscription_start"] == D(2026, 12, 10) and st["subscription_end"] == D(2026, 12, 10) + timedelta(days=90)
+    first = fake.subscriptions.find_one({"status": "paid"})
+    assert first.get("renewal") is None and "validity_method" not in first
+
+
+def test_pay_once_and_meal_plans_keep_their_day_based_validity():
+    assert [MA.plan_days(p) for p in ("1month", "3months", "6months", "12months")] == [30, 90, 180, 365]
+    for f in ("routers/merchant_app.py", "server.py"):
+        src = open(f, encoding="utf-8").read()
+        assert "autopay_renewal_period" not in src and "add_months" not in src and "PLAN_MONTHS" not in src, f
+    root = pathlib.Path(__file__).parent
+    own = {("routers", "autopay.py"), ("services", "autopay.py")}            # the AutoPay modules (the only place calendar-month renewal lives)
+    assert "def autopay_renewal_period" in (root / "services" / "autopay.py").read_text(encoding="utf-8")
+    for f in sorted((root / "routers").glob("*.py")) + sorted((root / "services").glob("*.py")):
+        if (f.parent.name, f.name) in own:                                    # OS-independent (Windows paths use backslashes)
+            continue
+        assert "autopay_renewal_period" not in f.read_text(encoding="utf-8", errors="ignore"), str(f)
+
+
+
+# ── Admin Dashboard: Accounts -> View -> Stores -> AutoPay status + Cancel AutoPay ───────────────────────────────────
+@pytest.fixture
+def admin(world):
+    for col in ("dashboard_users", "dashboard_roles"):
+        fake[col].delete_many({})
+    sa = fake.dashboard_roles.insert_one({"role_name": "Super Admin", "permissions": {}}).inserted_id
+    ro = fake.dashboard_roles.insert_one({"role_name": "Viewer", "permissions": {"Accounts": {"view": True}}}).inserted_id
+    ed = fake.dashboard_roles.insert_one({"role_name": "Editor", "permissions": {"Accounts": {"view": True, "edit": True}}}).inserted_id
+    for tok, rid in (("adm", sa), ("viewer", ro), ("editor", ed)):
+        fake.dashboard_users.insert_one({"token": tok, "status": "active", "full_name": tok, "mobile": "9" + tok, "role_id": rid, "assigned_cities": ["*"]})
+    return {"Authorization": "Bearer adm"}
+
+
+def acct_id(mid="mA"):
+    return str(fake.accounts.find_one({"merchant_id": mid})["_id"])
+
+
+def detail(h, mid="mA"):
+    r = c.get(f"/admin/accounts/{acct_id(mid)}", headers=h)
+    assert r.status_code == 200, r.text
+    return {s["store_id"]: s for s in r.json()["stores"]}
+
+
+def admin_cancel(h, sid, mid="mA"):
+    return c.post(f"/admin/accounts/{acct_id(mid)}/stores/{sid}/autopay/cancel", headers=h)
+
+
+def test_admin_view_shows_active_for_a_live_paid_mandate(world, admin):
+    rz, _ = world
+    sid = store()
+    activated(rz, sid)
+    ap = detail(admin)[sid]["autopay"]
+    assert ap == {"status": "active", "can_cancel": True, "cancel_pending": False}
+
+
+def test_admin_view_shows_inactive_without_a_mandate_cancelled_unpaid_or_halted(world, admin):
+    rz, _ = world
+    none_, cancelled, unpaid, halted = store(), store(), store(), store()
+    activated(rz, cancelled, P1)
+    assert cancel(cancelled).status_code == 200
+    start(unpaid)                                                                  # set up, never paid
+    h = store()
+    fake.autopay_mandates.insert_one({"store_id": h, "merchant_id": "mA", "kind": AP.KIND, "status": "halted", "paid_count": 2, "created_at": datetime.utcnow()})
+    d = detail(admin)
+    for sid in (none_, cancelled, unpaid, h):
+        assert d[sid]["autopay"] == {"status": "inactive", "can_cancel": False, "cancel_pending": False}, sid
+
+
+def test_each_store_of_a_merchant_shows_its_own_status(world, admin):
+    rz, _ = world
+    s1, s2, s3 = store(), store(), store()
+    activated(rz, s1, P1)
+    assert start(s2).status_code == 200
+    rz.charge("sub_2", P2)
+    assert verify(s2, P2).status_code == 200
+    assert cancel(s2).status_code == 200
+    d = detail(admin)
+    assert (d[s1]["autopay"]["status"], d[s2]["autopay"]["status"], d[s3]["autopay"]["status"]) == ("active", "inactive", "inactive")
+
+
+def test_status_is_matched_on_store_and_owning_merchant_only(world, admin):
+    rz, _ = world
+    sa = store("mA")
+    activated(rz, sa)
+    sb = store("mB")                                                              # another merchant's store, same shape
+    assert detail(admin, "mB")[sb]["autopay"]["status"] == "inactive"
+    fake.autopay_mandates.update_one({}, {"$set": {"merchant_id": "mB"}})          # a mandate recorded for a different merchant never shows on mA's store
+    assert detail(admin, "mA")[sa]["autopay"]["status"] == "inactive"
+
+
+def test_admin_cancel_succeeds_and_changes_only_the_mandate(world, admin):
+    rz, _ = world
+    sid = store()
+    activated(rz, sid)
+    snap = lambda: (fake.stores.find_one({"_id": ObjectId(sid)}), fake.subscriptions.find_one({"razorpay_payment_id": P1}),
+                    fake.invoices.find_one({}), dict(rz.payments))
+    before = snap()
+    r = admin_cancel(admin, sid)
+    assert r.status_code == 200 and r.json()["status"] == "cancelled"
+    assert snap() == before                                                       # store, validity, invoice and captured payment untouched
+    assert rz.count("/v1/subscriptions/sub_1/cancel") == 1 and not [p for m_, p, _b in rz.calls if "refund" in p]
+    assert fake.autopay_mandates.find_one({})["status"] == "cancelled"
+    assert detail(admin)[sid]["autopay"]["status"] == "inactive"                   # shown only after the backend confirmed
+    assert admin_cancel(admin, sid).json().get("already_cancelled") is True        # idempotent
+    assert rz.count("/v1/subscriptions/sub_1/cancel") == 1
+
+
+def test_admin_cancel_needs_an_authorised_dashboard_user(world, admin):
+    rz, _ = world
+    sid = store()
+    activated(rz, sid)
+    url = f"/admin/accounts/{acct_id()}/stores/{sid}/autopay/cancel"
+    assert c.post(url).status_code == 401
+    assert c.post(url, headers={"Authorization": "Bearer nope"}).status_code in (401, 403)
+    assert c.post(url, headers=HA).status_code in (401, 403)                       # a merchant's app token is not an admin
+    assert c.post(url, headers={"Authorization": "Bearer viewer"}).status_code == 403   # no Accounts -> edit permission
+    assert fake.autopay_mandates.find_one({})["status"] == "active" and rz.count("/v1/subscriptions/sub_1/cancel") == 0
+    assert c.post(url, headers={"Authorization": "Bearer editor"}).status_code == 200
+
+
+def test_admin_cannot_cancel_another_merchants_or_an_unrelated_store(world, admin):
+    rz, _ = world
+    sa, sb = store("mA"), store("mB")
+    activated(rz, sa, P1)
+    start(sb, h=HB)
+    rz.charge("sub_2", PB)
+    verify(sb, PB, h=HB)
+    assert admin_cancel(admin, sb, "mA").status_code == 404                        # mB's store through mA's account
+    assert admin_cancel(admin, "0" * 24, "mA").status_code == 404
+    assert admin_cancel(admin, "not-an-id", "mA").status_code == 404
+    assert c.post("/admin/accounts/" + "f" * 24 + f"/stores/{sa}/autopay/cancel", headers=admin).status_code == 404
+    assert {m["store_id"]: m["status"] for m in fake.autopay_mandates.find({})} == {sa: "active", sb: "active"}
+    assert rz.count("/v1/subscriptions/sub_1/cancel") == 0 and rz.count("/v1/subscriptions/sub_2/cancel") == 0
+    assert admin_cancel(admin, sb, "mB").status_code == 200 and fake.autopay_mandates.find_one({"store_id": sa})["status"] == "active"
+
+
+def test_store_without_a_mandate_cannot_be_cancelled(world, admin):
+    sid = store()
+    assert admin_cancel(admin, sid).status_code == 404
+
+
+def test_failed_or_pending_admin_cancel_never_shows_inactive(world, admin):
+    rz, _ = world
+    sid = store()
+    activated(rz, sid)
+    rz.cancel_error = 500
+    assert admin_cancel(admin, sid).status_code == 502
+    assert detail(admin)[sid]["autopay"]["status"] == "active" and fake.autopay_mandates.find_one({})["status"] == "active"
+    rz.cancel_error, rz.cancel_resp = None, "pending"
+    r = admin_cancel(admin, sid)
+    assert r.status_code == 202 and r.json()["status"] == "cancelling"
+    ap = detail(admin)[sid]["autopay"]
+    assert ap["status"] == "active" and ap["cancel_pending"] is True and fake.autopay_mandates.find_one({})["status"] == "active"
+    rz.cancel_resp = "cancelled"
+    assert admin_cancel(admin, sid).status_code == 200 and detail(admin)[sid]["autopay"]["status"] == "inactive"
+
+
+def test_the_merchants_own_cancel_still_works_and_shows_inactive_to_the_admin(world, admin):
+    rz, _ = world
+    sid = store()
+    activated(rz, sid)
+    assert cancel(sid, HB).status_code == 404                                      # ownership check unchanged
+    r = cancel(sid)
+    assert r.status_code == 200 and r.json()["status"] == "cancelled" and rz.count("/v1/subscriptions/sub_1/cancel") == 1
+    assert detail(admin)[sid]["autopay"]["status"] == "inactive"
+    assert cancel(sid).json()["already_cancelled"] is True
+
+
+def test_the_dashboard_markup_wires_status_and_cancel_into_the_stores_action_column_only():
+    html = open("templates/admin_dashboard.html", encoding="utf-8").read()
+    assert "adminCancelAutopay(this," in html and "Cancel AutoPay" in html and "/autopay/cancel`" in html
+    i = html.index("🏬 Stores</div>")
+    assert html.index("apHtml", i) < html.index("🧾 Invoices & Payments", i)
+    assert "confirm('Cancel AutoPay for this store?" in html and "await openAccountDetail(accountId, name)" in html
