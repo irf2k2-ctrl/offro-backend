@@ -24,7 +24,8 @@ One generic link that only opens the OffrO app (no product / store routing):
       served with placeholder values, because a wrong file silently breaks
       verification.
 
-No database access; nothing here touches any existing route.
+No database access for the plain link. The optional Share & Earn `?ref=CODE` (a valid-format code only) additionally counts the open
+and carries the code to Google Play's `referrer`; without a code the page is exactly what it always was.
 """
 import html as _html
 import json as _json
@@ -32,7 +33,7 @@ import os
 import re
 from urllib.parse import quote
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 router = APIRouter(tags=["Smart Link"])
@@ -98,16 +99,31 @@ def apple_app_site_association():
 
 
 # ── landing page ──────────────────────────────────────────────────────────
-def _android_intent_url():
-    fallback = quote(PLAY_STORE_URL, safe="")
+_REF_RE = re.compile(r"^[A-Z0-9]{6,12}$")
+
+
+def clean_ref(value) -> str:
+    """A Share & Earn referral code from the link's ?ref=, or '' (anything else is ignored; the page then behaves exactly as before)."""
+    c = re.sub(r"[\s-]+", "", str(value or "")).upper()
+    return c if _REF_RE.match(c) else ""
+
+
+def _play_url(ref: str = "") -> str:
+    # Google Play hands the `referrer` value to the installed app (Play Install Referrer), so the code can survive the install.
+    return PLAY_STORE_URL + ("&referrer=" + quote("ref=" + ref, safe="") if ref else "")
+
+
+def _android_intent_url(ref: str = ""):
+    fallback = quote(_play_url(ref), safe="")
     return (f"intent://{LINK_HOST}{OPEN_PATH}"
             f"#Intent;scheme=https;package={ANDROID_PACKAGE};"
             f"S.browser_fallback_url={fallback};end")
 
 
-def render_landing():
+def render_landing(ref: str = ""):
+    ref = clean_ref(ref)
     e = _html.escape
-    intent = e(_android_intent_url(), quote=True)
+    intent = e(_android_intent_url(ref), quote=True)
     page_url = f"https://{LINK_HOST}{OPEN_PATH}"
     return f"""<!doctype html>
 <html lang="en"><head>
@@ -132,13 +148,13 @@ a.btn{{display:block;text-align:center;padding:13px;border-radius:12px;margin-to
 <h1>OffrO</h1>
 <p>Discover offers near you</p>
 <a class="btn primary" id="open" href="{intent}">Open in OffrO</a>
-<a class="btn secondary" href="{e(PLAY_STORE_URL, quote=True)}">Get it on Google Play</a>
+<a class="btn secondary" href="{e(_play_url(ref), quote=True)}">Get it on Google Play</a>
 <a class="btn secondary" href="{e(APP_STORE_URL, quote=True)}">Download on the App Store</a>
 </div></div>
 <script>
 (function(){{
   var ua = navigator.userAgent || "";
-  if (/Android/i.test(ua)) {{ window.location.replace({_json.dumps(_android_intent_url())}); }}
+  if (/Android/i.test(ua)) {{ window.location.replace({_json.dumps(_android_intent_url(ref))}); }}
   else if (/iPhone|iPad|iPod/i.test(ua)) {{ window.location.replace({_json.dumps(APP_STORE_URL)}); }}
   else {{ var o = document.getElementById("open"); if (o) o.style.display = "none"; }}
 }})();
@@ -146,7 +162,21 @@ a.btn{{display:block;text-align:center;padding:13px;border-radius:12px;margin-to
 </body></html>"""
 
 
+def _client_ip(request: Request) -> str:
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return fwd or (request.client.host if request.client else "")
+
+
 @router.get(OPEN_PATH, response_class=HTMLResponse, include_in_schema=False)
-def open_offro():
-    return HTMLResponse(content=render_landing(),
-                        headers={"Cache-Control": "public, max-age=300"})
+def open_offro(request: Request, ref: str = ""):
+    code = clean_ref(ref)
+    if not code:
+        # No referral code: exactly the page and caching it always had; no database access.
+        return HTMLResponse(content=render_landing(), headers={"Cache-Control": "public, max-age=300"})
+    # Share & Earn: count the open (admin metric, best effort), pass the code to Google Play, and never cache so every open is counted.
+    try:
+        from services import share_earn as _se
+        _se.record_open(code, _client_ip(request), request.headers.get("user-agent", ""))
+    except Exception:
+        pass
+    return HTMLResponse(content=render_landing(code), headers={"Cache-Control": "no-store"})

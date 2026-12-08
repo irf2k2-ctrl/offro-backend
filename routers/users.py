@@ -99,6 +99,30 @@ def check_phone(data: dict):
 # POST /user/register
 # Called by Flutter on Register tab after check-phone confirms number is new.
 # ══════════════════════════════════════════════════════════════════════════════
+def _ever_had_account(variants) -> bool:
+    """True when this number already has a row in ANY customer/merchant store (checked BEFORE the new account is created by the caller's
+    duplicate guards, so here it only sees legacy stores; deleted accounts are flagged by the re-registration branch)."""
+    try:
+        return bool(db.merchants.find_one({"phone": {"$in": variants}}))
+    except Exception:
+        return False
+
+
+def _share_earn_attribute(data: dict, account, previously_registered: bool = False) -> dict:
+    """Share & Earn: record who referred this new account (pays nothing here). Strictly additive: any problem is logged and the
+    registration result is unchanged. Returns {'referral': {'applied': bool}} only when the app sent a code."""
+    code, claim = str((data or {}).get("referral_code") or "").strip(), str((data or {}).get("referral_claim_id") or "").strip()
+    if not (code or claim) or not account:
+        return {}
+    try:
+        from services import share_earn as _se
+        res = _se.on_register(account, code=code, claim_id=claim, previously_registered=previously_registered)
+        return {"referral": {"applied": bool(res.get("applied"))}}
+    except Exception as _e:
+        print(f"[REGISTER] Share & Earn attribution skipped type={type(_e).__name__}")
+        return {}
+
+
 @router.post("/register")
 def register_user(data: dict):
     raw_phone = str(data.get("phone", "")).strip()
@@ -186,7 +210,9 @@ def register_user(data: dict):
         db.accounts.update_one({"_id": existing["_id"]}, acct_upd)
         acct_id = str(existing["_id"])
         print(f"[REGISTER] ✅ Re-registered as new account (was {existing.get('status')}): {phone} name={name} id={acct_id}")
-        return {"message": "Registered successfully", "account_id": acct_id}
+        # Share & Earn: a number that ever had an account is never a NEW referred customer (recorded as rejected, registration unaffected).
+        _ref = _share_earn_attribute(data, db.accounts.find_one({"_id": existing["_id"]}), previously_registered=True)
+        return {"message": "Registered successfully", "account_id": acct_id, **_ref}
 
     # Block duplicate registration across all collections (still-active accounts only)
     if existing:
@@ -228,7 +254,8 @@ def register_user(data: dict):
     )
 
     print(f"[REGISTER] ✅ New user registered: {phone} name={name} id={acct_id}")
-    return {"message": "Registered successfully", "account_id": acct_id}
+    _ref = _share_earn_attribute(data, db.accounts.find_one({"_id": result.inserted_id}), previously_registered=_ever_had_account(variants))
+    return {"message": "Registered successfully", "account_id": acct_id, **_ref}
 
 @router.post("/logout")
 def logout_user():
@@ -359,7 +386,7 @@ def account_login(data: dict, request: Request):
     # D2: a phone number alone never yields a session. Needs a verified OTP proof for THIS number (checked with MSG91 by the server), or an
     # existing session of the same account (switch mode / restore); old apps that send only the phone get HTTP 426. See services/login_proof.py.
     from services import login_proof as _lp
-    _lp.require_login_proof(request, data, variants)
+    _proof_kind = _lp.require_login_proof(request, data, variants)
 
     # ── Primary: unified accounts collection ──
     acct = db.accounts.find_one({"phone": {"$in": variants}})
@@ -425,6 +452,15 @@ def account_login(data: dict, request: Request):
                           "whatsapp_consent_result": _res.get("result")}})
         except Exception as _e:
             print(f"[ACCOUNT-LOGIN] WhatsApp consent not recorded yet type={type(_e).__name__}")
+
+    # Share & Earn: the first OTP-proven login of a referred NEW account settles the referral (pays the referrer once). Never blocks or
+    # changes the login; any problem is logged without personal data.
+    if not is_merchant or "user" in roles:
+        try:
+            from services import share_earn as _se
+            _se.on_verified_login(acct, _proof_kind)
+        except Exception as _e:
+            print(f"[ACCOUNT-LOGIN] Share & Earn settlement skipped type={type(_e).__name__}")
 
     resp_data = {
         "account_id":     acct_id,

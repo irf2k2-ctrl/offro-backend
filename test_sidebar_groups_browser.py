@@ -12,11 +12,11 @@ from test_deals_admin_browser import BASE, STUB, _open, browser  # noqa: F401  (
 fake = sys.modules["database"].db
 ORIG = "templates/admin_dashboard.html"
 ALL = ["overview", "accounts", "stores", "influencers", "product_cards", "categories", "deals", "cities", "promo_sliders", "admin_banners",
-       "popup_campaigns", "social", "wa_campaigns", "notifications", "merchant_txns", "gift_product_requests", "pricing_plans", "discounts",
+       "popup_campaigns", "social", "wa_campaigns", "notifications", "merchant_txns", "gift_product_requests", "pricing_plans", "discounts", "share_earn",
        "reviews", "wa_chat", "terms", "disclaimer", "policies", "about", "translations", "default_images", "rbac_users", "rbac_roles", "rbac_logs"]
 GROUPS = {"store": ["accounts", "stores", "influencers", "product_cards", "categories", "deals", "cities"],
           "marketing": ["promo_sliders", "admin_banners", "popup_campaigns", "social", "wa_campaigns", "notifications"],
-          "finance": ["merchant_txns", "gift_product_requests", "pricing_plans", "discounts"],
+          "finance": ["merchant_txns", "gift_product_requests", "pricing_plans", "discounts", "share_earn"],
           "engagement": ["reviews", "wa_chat"],
           "content": ["terms", "disclaimer", "policies", "about", "translations", "default_images"],
           "admin": ["rbac_users", "rbac_roles", "rbac_logs"]}

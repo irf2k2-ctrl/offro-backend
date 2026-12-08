@@ -247,6 +247,7 @@ function _secUrl(u) {
       <a href="#" onclick="showSection('gift_product_requests',this)"><i class="fas fa-gift fa-fw"></i> Gift Vouchers</a>
       <a href="#" onclick="showSection('pricing_plans',this)"><i class="fas fa-layer-group fa-fw"></i> Pricing &amp; Plans</a>
       <a href="#" onclick="showSection('discounts',this)"><i class="fas fa-tag fa-fw"></i> Discount Codes</a>
+      <a href="#" id="nav-share_earn" onclick="showSection('share_earn',this)"><i class="fas fa-share-nodes fa-fw"></i> Rewards Management</a>
     </div></div>
   </div>
   <div class="nav-group" data-group="engagement">
@@ -1098,6 +1099,35 @@ function _secUrl(u) {
       <button class="btn-p mt-3" onclick="saveAbout()"><i class="fas fa-save"></i> Save</button>
       <p id="about_msg" class="mt-2" style="font-size:12px;color:var(--primary);"></p>
     </div>
+  </div>
+
+  <!-- REWARDS MANAGEMENT > OFFRO REWARDS (Share & Earn). Super Admin only; every settings change is audited by the server. -->
+  <div id="section-share_earn" class="section">
+    <div class="page-title">Rewards Management <span style="font-weight:400;color:#888;font-size:15px">&rsaquo; OffrO Rewards (Share &amp; Earn)</span></div>
+    <div id="se_msg" style="display:none;margin-bottom:12px" class="alert"></div>
+    <div class="table-wrap" style="padding:20px;max-width:760px;margin-bottom:20px;">
+      <div id="se_tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px"></div>
+      <div class="row g-2">
+        <div class="col-md-4"><label class="form-label">Status</label>
+          <select id="se_enabled" class="form-select"><option value="false">Disabled</option><option value="true">Enabled</option></select></div>
+        <div class="col-md-4"><label class="form-label">Points per successful referral</label><input id="se_points" type="number" min="0" class="form-control"></div>
+        <div class="col-md-4"><label class="form-label">Max referrals per customer</label><input id="se_max" type="number" min="0" class="form-control"></div>
+        <div class="col-12"><label class="form-label">Title</label><input id="se_title" maxlength="80" class="form-control"></div>
+        <div class="col-12"><label class="form-label">Description</label><textarea id="se_desc" maxlength="300" rows="2" class="form-control"></textarea></div>
+        <div class="col-12"><label class="form-label">Share message <small class="text-muted">({name} = customer's first name)</small></label><textarea id="se_msg_text" maxlength="1000" rows="3" class="form-control"></textarea></div>
+        <div class="col-12"><label class="form-label">Terms and conditions</label><textarea id="se_terms" maxlength="10000" rows="4" class="form-control"></textarea></div>
+        <div class="col-12"><label class="form-label">Share image (PNG / JPEG / WebP, up to ~1.5 MB)</label>
+          <input id="se_image" type="file" accept="image/png,image/jpeg,image/webp" class="form-control">
+          <div style="margin-top:6px;font-size:13px"><span id="se_image_state" class="text-muted"></span>
+            <a href="#" id="se_image_remove" onclick="seRemoveImage();return false" style="margin-left:10px;display:none">Remove image</a></div></div>
+      </div>
+      <div style="margin-top:14px;font-size:13px;color:#666">Rewards are paid only for new customers who register and verify their mobile OTP within 30 days of opening the link. Points and limit are locked per referral when it is attributed, so changing them affects only later referrals.</div>
+      <button class="btn btn-primary" style="margin-top:12px" onclick="seSave()"><i class="fas fa-save"></i> Save <span id="se_save_iso"></span></button>
+    </div>
+    <h6 style="color:var(--primary);font-weight:700;margin:6px 0 10px">Performance by country</h6>
+    <div class="table-wrap" style="margin-bottom:20px"><table class="table"><thead><tr><th>Country</th><th>Status</th><th>Shared</th><th>Opened</th><th>Attributed</th><th>Registered</th><th>Pending</th><th>Rejected</th><th>Points awarded</th></tr></thead><tbody id="se_perf"></tbody></table></div>
+    <h6 style="color:var(--primary);font-weight:700;margin:6px 0 10px">Referrals <small class="text-muted">(recipient phone numbers are masked)</small></h6>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Referrer</th><th>Country</th><th>Code</th><th>Recipient</th><th>Status</th><th>Reason</th><th>Points</th><th>Attributed</th><th>Credited</th></tr></thead><tbody id="se_rows"></tbody></table></div>
   </div>
 
   <!-- DISCOUNT CODES -->
@@ -2217,6 +2247,59 @@ async function saveAbout() {
 
 // ===== DISCOUNTS =====
 let allDiscounts = [];
+
+// ── Rewards Management > OffrO Rewards (Share & Earn) ─────────────────────────────────────────────
+let _se = {countries: [], iso: "IN", image: null};
+function seMsg(t, ok) { const m = document.getElementById("se_msg"); m.style.display = t ? "block" : "none"; m.className = "alert " + (ok ? "alert-success" : "alert-danger"); m.textContent = t || ""; }
+async function loadShareEarn() {
+  try {
+    const r = await fetch("/admin/share-earn/config", {credentials: "include"});
+    if (r.status === 401 || r.status === 403) { seMsg("Only a Super Admin can manage OffrO Rewards.", false); return; }
+    const d = await r.json(); _se.countries = d.countries || []; seTabs(); seFill();
+    const rep = await fetch("/admin/share-earn/report", {credentials: "include"});
+    if (rep.ok) seReport(await rep.json());
+  } catch (e) { seMsg("Could not load OffrO Rewards.", false); }
+}
+function seTabs() {
+  document.getElementById("se_tabs").innerHTML = _se.countries.map(c =>
+    '<button type="button" class="btn btn-sm ' + (c.country === _se.iso ? "btn-primary" : "btn-outline-secondary") + '" onclick="seSelect(\'' + c.country + '\')">' + c.country + (c.effective ? " \u2713" : "") + '</button>').join("");
+}
+function seSelect(iso) { _se.iso = iso; seTabs(); seFill(); }
+function seFill() {
+  const c = _se.countries.find(x => x.country === _se.iso) || {}; _se.image = null;
+  document.getElementById("se_enabled").value = c.enabled ? "true" : "false";
+  document.getElementById("se_points").value = c.points || 0; document.getElementById("se_max").value = c.max_referrals || 0;
+  document.getElementById("se_title").value = c.title || ""; document.getElementById("se_desc").value = c.description || "";
+  document.getElementById("se_msg_text").value = c.share_message || ""; document.getElementById("se_terms").value = c.terms || "";
+  document.getElementById("se_image").value = "";
+  document.getElementById("se_image_state").textContent = c.has_image ? "An image is set." : "No image set.";
+  document.getElementById("se_image_remove").style.display = c.has_image ? "inline" : "none";
+  document.getElementById("se_save_iso").textContent = _se.iso;
+}
+document.addEventListener("change", function (ev) {
+  if (!ev.target || ev.target.id !== "se_image") return;
+  const f = ev.target.files && ev.target.files[0]; if (!f) { _se.image = null; return; }
+  if (f.size > 1500000) { seMsg("The image is larger than 1.5 MB.", false); ev.target.value = ""; return; }
+  const rd = new FileReader(); rd.onload = () => { _se.image = rd.result; }; rd.readAsDataURL(f);
+});
+function seRemoveImage() { _se.image = ""; document.getElementById("se_image_state").textContent = "The image will be removed when you save."; }
+async function seSave() {
+  const body = {enabled: document.getElementById("se_enabled").value === "true", points: parseInt(document.getElementById("se_points").value || "0", 10),
+    max_referrals: parseInt(document.getElementById("se_max").value || "0", 10), title: document.getElementById("se_title").value,
+    description: document.getElementById("se_desc").value, share_message: document.getElementById("se_msg_text").value, terms: document.getElementById("se_terms").value};
+  if (_se.image !== null) body.share_image = _se.image;
+  try {
+    const r = await fetch("/admin/share-earn/config/" + _se.iso, {method: "PUT", credentials: "include", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const d = await r.json();
+    if (!r.ok) { seMsg((d.detail && d.detail.message) || "Could not save.", false); return; }
+    const i = _se.countries.findIndex(x => x.country === d.country); if (i >= 0) _se.countries[i] = d;
+    seMsg("Saved " + d.country + ".", true); seTabs(); seFill(); loadShareEarn();
+  } catch (e) { seMsg("Could not save.", false); }
+}
+function seReport(d) {
+  document.getElementById("se_perf").innerHTML = (d.countries || []).map(c => "<tr><td>" + escHtml(c.country) + "</td><td>" + (c.enabled ? "Enabled" : "Off") + "</td><td>" + c.shared + "</td><td>" + c.opened + "</td><td>" + c.attributed + "</td><td>" + c.registered + "</td><td>" + c.pending + "</td><td>" + c.rejected + "</td><td>" + c.points_awarded + "</td></tr>").join("");
+  document.getElementById("se_rows").innerHTML = (d.referrals || []).map(r => "<tr><td>" + escHtml(r.referrer_name) + "<br><small>" + escHtml(r.referrer_phone) + "</small></td><td>" + escHtml(r.referrer_country) + "</td><td>" + escHtml(r.referral_code) + "</td><td>" + escHtml(r.recipient_phone) + "</td><td>" + escHtml(r.status) + "</td><td>" + escHtml(r.reason) + "</td><td>" + r.points + "</td><td>" + escHtml(r.attributed_at) + "</td><td>" + escHtml(r.credited_at) + "</td></tr>").join("") || '<tr><td colspan="9" class="text-muted">No referrals yet.</td></tr>';
+}
 async function loadDiscounts() {
   try {
     let r = await fetch("/admin/discounts", {credentials:"include"});
@@ -2733,6 +2816,8 @@ const RBAC_SECTION_MAP = {
   "User Management":   ["rbac_users","rbac_roles","rbac_logs"],
   "__super_admin_only": ["about","overview","disclaimer"]
 };
+// Share & Earn (Rewards Management) is Super Admin only; added without changing the original list above.
+RBAC_SECTION_MAP["__super_admin_only"].push("share_earn");
 
 function _rbacCanView(sectionId) {
   if (!window._rbacMe) return true; // not loaded yet — allow
@@ -3016,6 +3101,7 @@ function showSection(name, el){
   if(name==="social" && window.SocialLinks) SocialLinks.open();
   // merchant_txns handled by script block 5 override
   if(name==="discounts") loadDiscounts();
+  if(name==="share_earn") loadShareEarn();
   if(name==="influencers") loadInfluencers();
   if(name==="about") loadAbout();
   if(name==="reviews") loadReviews();
