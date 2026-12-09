@@ -734,3 +734,25 @@ def activity(account: dict) -> dict:
     return {"enabled": bool(cfg.get("effective")), "shared": db[C_SHARES].count_documents({"account_id": aid}), "registered": credited_count(aid),
             "max_referrals": int(cfg.get("max_referrals") or 0), "limit_reached": limit_reached(account, cfg) if cfg.get("effective") else False,
             "points_earned": sum(c["points"] for c in credits), "credits": credits}
+
+
+# ── terms migration (read-only) ─────────────────────────────────────────────────────────────────────────────────
+# The Terms & Conditions text moved from the per-country admin setting into the app's translation keys (`shareEarnTermsText`).
+# The stored per-country `terms` values are NOT touched or deleted; this report only shows whether what was configured is identical to
+# the wording that now ships in the app, so nothing is lost silently.
+BUNDLED_TERMS_EN = ("1. Rewards apply to eligible referrals only.\n2. Rewards are credited after successful registration and campaign "
+                    "requirements are met.\n3. Self-referrals, duplicate or fraudulent accounts are not eligible.\n4. OffrO may modify or end "
+                    "the programme at any time.")
+
+
+def terms_migration_report() -> list:
+    """One row per country that still has terms stored: {country, identical_to_app_text, text}. Read-only."""
+    def norm(t):
+        return "\n".join(x.strip() for x in str(t or "").replace("\r\n", "\n").strip().split("\n"))
+    rows = []
+    doc = db[C_CAMPAIGN].find_one({"_id": CAMPAIGN_ID}) or {}
+    for iso, cfg in sorted((doc.get("countries") or {}).items()):
+        t = (cfg or {}).get("terms") or ""
+        if str(t).strip():
+            rows.append({"country": iso, "identical_to_app_text": norm(t) == norm(BUNDLED_TERMS_EN), "text": t})
+    return rows

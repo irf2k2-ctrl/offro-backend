@@ -29,10 +29,9 @@ MODULE = "Rewards"
 
 
 def referral_link(code: str) -> str:
-    """The shared URL. Production: https://theoffro.com/open?ref=CODE (verified App Link / Universal Link). Staging: the staging host's
-    /share-earn/join?ref=CODE, because the security middleware deliberately keeps /open closed on staging hosts."""
-    base = link_base()
-    return f"{base}/open?ref={code}" if base == PRODUCTION_LINK_BASE else f"{base}/share-earn/join?ref={code}"
+    """The shared URL is short and branded: https://theoffro.com/r/CODE (production) or <staging host>/r/CODE. The older
+    /open?ref=CODE and /share-earn/join?ref=CODE links stay valid for links that were already shared."""
+    return f"{link_base()}/r/{code}"
 
 
 def staging_branded_base() -> str:

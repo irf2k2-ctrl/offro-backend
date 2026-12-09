@@ -44,6 +44,7 @@ PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.offro.app"
 APP_STORE_URL = "https://apps.apple.com/il/app/offro/id6798829235"
 LINK_HOST = "theoffro.com"
 OPEN_PATH = "/open"
+SHORT_PREFIX = "/r"        # short referral link: https://theoffro.com/r/CODE (the long /open?ref=CODE and /share-earn/join links keep working)
 
 _HEX64 = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){31}$")
 _TEAM_ID = re.compile(r"^[A-Z0-9]{10}$")
@@ -72,7 +73,8 @@ def build_aasa(team_id):
         "applinks": {
             "details": [{
                 "appIDs": [f"{team_id}.{IOS_BUNDLE_ID}"],
-                "components": [{"/": OPEN_PATH, "comment": "OffrO Smart Link"}],
+                "components": [{"/": OPEN_PATH, "comment": "OffrO Smart Link"},
+                               {"/": SHORT_PREFIX + "/*", "comment": "OffrO referral short link"}],
             }],
         },
     }
@@ -189,6 +191,10 @@ def render_referral(ref: str, state: str, ts: int = 0, join: bool = False, stay_
   else {{ var o = document.getElementById("open"); if (o && !/iPhone|iPad|iPod/i.test(ua)) o.style.display = "none"; }}
 }})();
 </script>"""
+    dl_class = "secondary" if state == "valid" else "primary"
+    download_btn = (f'<a class="btn {dl_class}" id="download" href="{e(_play_url(ref_for_links, ts), quote=True)}">Download OffrO</a>'
+                    f'<script>(function(){{var d=document.getElementById("download");if(d&&/iPhone|iPad|iPod/i.test(navigator.userAgent||""))'
+                    f'd.href={_json.dumps(APP_STORE_URL)};}})();</script>')
     open_btn = f'<a class="btn primary" id="open" href="{e(open_href, quote=True)}">Open in OffrO</a>' if state == "valid" else ""
     return f"""<!doctype html>
 <html lang="en"><head>
@@ -205,6 +211,7 @@ def render_referral(ref: str, state: str, ts: int = 0, join: bool = False, stay_
 <h1>{e(title)}</h1>
 <p>{e(text)}</p>
 {open_btn}
+{download_btn}
 <a class="btn secondary" href="{e(_play_url(ref_for_links, ts), quote=True)}">Get it on Google Play</a>
 <a class="btn secondary" href="{e(APP_STORE_URL, quote=True)}">Download on the App Store</a>
 <div class="note">Your invitation applies to new OffrO customers who register and verify their mobile number.</div>
@@ -250,7 +257,7 @@ def _client_ip(request: Request) -> str:
     return fwd or (request.client.host if request.client else "")
 
 
-def _referral_page(request: Request, ref: str, join: bool, no_auto: bool = False):
+def _referral_page(request: Request, ref: str, join: bool, no_auto: bool = False, short: bool = False):
     """Shared by /open?ref= (production link) and /share-earn/join?ref= (staging-safe link)."""
     import time
     code = clean_ref(ref)
@@ -269,7 +276,7 @@ def _referral_page(request: Request, ref: str, join: bool, no_auto: bool = False
     if join:
         host = (request.headers.get("host") or "").strip().lower()
         if re.match(r"^[a-z0-9.-]+$", host):
-            stay = f"https://{host}{JOIN_PATH}?ref={code}&na=1"
+            stay = f"https://{host}{SHORT_PREFIX}/{code}?na=1" if short else f"https://{host}{JOIN_PATH}?ref={code}&na=1"
     return HTMLResponse(content=render_referral(code, state, int(time.time()), join=join, stay_url=stay, no_auto=no_auto),
                         headers={"Cache-Control": "no-store"})
 
@@ -280,6 +287,15 @@ def open_offro(request: Request, ref: str = ""):
         # No referral code: exactly the page and caching it always had; no database access.
         return HTMLResponse(content=render_landing(), headers={"Cache-Control": "public, max-age=300"})
     return _referral_page(request, ref, join=False)
+
+
+@router.get(SHORT_PREFIX + "/{code}", response_class=HTMLResponse, include_in_schema=False)
+def short_referral(code: str, request: Request, na: str = ""):
+    """The short, branded Share & Earn link (https://theoffro.com/r/CODE). Same behaviour and the same first-open tracking as /open?ref=;
+    on a staging host (where /open is closed and the host is not a verified App Link domain) it behaves like the join page."""
+    from services.security import is_staging_host
+    join = is_staging_host(request.headers.get("host") or "")
+    return _referral_page(request, code, join=join, no_auto=(na == "1"), short=True)
 
 
 @router.get(JOIN_PATH, response_class=HTMLResponse, include_in_schema=False)

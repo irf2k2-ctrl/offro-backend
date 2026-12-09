@@ -2,6 +2,8 @@
 Reward Points / QR behaviour is untouched.   Run:  python -m pytest test_share_earn.py -q -W ignore
 Uses the shared in-memory MongoDB (conftest.py): nothing here can reach a real database."""
 import base64
+import json
+import os
 import sys
 import threading
 from datetime import datetime, timedelta
@@ -165,7 +167,7 @@ def test_customer_view_shows_the_countrys_campaign_counters_and_link():
     a = referrer(name="Asha Rao")
     v = c.get("/user/share-earn", headers=bearer(a)).json()
     assert v["enabled"] and v["points"] == 50 and v["max_referrals"] == 3 and v["shared"] == 0 and v["registered"] == 0
-    assert v["limit_reached"] is False and v["referral_link"].endswith("ref=" + v["referral_code"])
+    assert v["limit_reached"] is False and v["referral_link"].endswith("/r/" + v["referral_code"])
     assert "title" not in v and "description" not in v                      # hidden from customers (stored values and the admin API keep them)
     assert v["share_text"].endswith(v["referral_link"]) and "Referral code" not in v["share_text"]       # the code is not in the shared text
     assert v["share_message"] == "Asha invites you to OffrO" and v["referral_link"] in v["share_text"]
@@ -186,11 +188,11 @@ def test_staging_links_use_the_staging_domain_and_everything_else_the_production
     monkeypatch.setattr(AE, "status", lambda: {"classification": "staging"})
     monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "offro-backend-staging-d375.up.railway.app")
     assert RS.link_base() == "https://offro-backend-staging-d375.up.railway.app"
-    assert RS.referral_link("ABCD2345") == "https://offro-backend-staging-d375.up.railway.app/share-earn/join?ref=ABCD2345"
+    assert RS.referral_link("ABCD2345") == "https://offro-backend-staging-d375.up.railway.app/r/ABCD2345"
     monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "admin.theoffro.com")
     assert RS.link_base() == "https://theoffro.com"                       # a production-looking domain is never used by the staging rule
     monkeypatch.setattr(AE, "status", lambda: {"classification": "production"})
-    assert RS.link_base() == "https://theoffro.com" and RS.referral_link("ABCD2345") == "https://theoffro.com/open?ref=ABCD2345"
+    assert RS.link_base() == "https://theoffro.com" and RS.referral_link("ABCD2345") == "https://theoffro.com/r/ABCD2345"
     monkeypatch.setattr(AE, "status", lambda: {"classification": "unknown"})
     assert RS.link_base() == "https://theoffro.com"
 
@@ -201,7 +203,7 @@ def test_branded_staging_base_is_used_only_when_safe(monkeypatch):
     monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "offro-backend-staging-d375.up.railway.app")
     monkeypatch.setenv("SHARE_EARN_STAGING_LINK_BASE", "https://staging.theoffro.com/")
     assert RS.link_base() == "https://staging.theoffro.com"
-    assert RS.referral_link("ABCD2345") == "https://staging.theoffro.com/share-earn/join?ref=ABCD2345"
+    assert RS.referral_link("ABCD2345") == "https://staging.theoffro.com/r/ABCD2345"
     for bad in ("https://theoffro.com", "http://staging.theoffro.com", "https://www.theoffro.com", "https://staging.theoffro.com/x",
                 "https://u:p@staging.theoffro.com", "https://staging.theoffro.com:8443", "staging.theoffro.com"):
         monkeypatch.setenv("SHARE_EARN_STAGING_LINK_BASE", bad)
@@ -639,6 +641,49 @@ def test_join_page_states_are_friendly_for_invalid_and_inactive_links():
     assert "isn\u2019t active" in c.get("/share-earn/join", params={"ref": code}, headers=h).text
 
 
+def test_short_link_is_short_branded_and_tracks_exactly_like_the_long_links():
+    configure("IN")
+    a = referrer()
+    code = code_of(a)
+    link = c.get("/user/share-earn", headers=bearer(a)).json()["referral_link"]
+    assert link == RS.link_base() + "/r/" + code                                                  # short form: host + /r/CODE only
+    assert "?ref=" not in link and "/open" not in link
+    # production host: the same page as /open?ref=, same app hand-off (verified /open App Link) and same Play referrer
+    r = c.get("/r/" + code, headers={"host": "theoffro.com", "user-agent": "Android", "x-forwarded-for": "203.0.113.50"})
+    assert r.status_code == 200 and "no-store" in r.headers["cache-control"]
+    assert f"intent://theoffro.com/open?ref={code}" in r.text.replace("&amp;", "&") and "referrer=ref%3D" + code in r.text
+    assert "Download OffrO" in r.text and 'id="download"' in r.text
+    assert fake.referral_opens.count_documents({}) == 1                                          # first open is recorded once per visitor
+    c.get("/r/" + code, headers={"host": "theoffro.com", "user-agent": "Android", "x-forwarded-for": "203.0.113.50"})
+    assert fake.referral_opens.count_documents({}) == 1 and fake.referral_opens.find_one({"count": 2})
+    # the older long links keep working and count against the same open record
+    c.get("/open", params={"ref": code}, headers={"host": "theoffro.com", "user-agent": "Android", "x-forwarded-for": "203.0.113.50"})
+    assert fake.referral_opens.count_documents({}) == 1 and fake.referral_opens.find_one({"count": 3})
+    # attribution is unchanged: the code from the short link still creates a claim and the claim is what registration uses
+    cl = c.post("/share-earn/claim", json={"code": code, "install_id": "inst-short-0001"}).json()
+    assert cl["valid"] is True and cl["claim_id"]
+
+
+def test_short_link_on_staging_host_works_while_open_stays_closed_and_never_loops_to_play():
+    configure("IN")
+    code = code_of(referrer())
+    h = {"host": "offro-backend-staging-d375.up.railway.app", "user-agent": "Android"}
+    assert c.get("/open", params={"ref": code}, headers=h).status_code == 404                  # security protection unchanged
+    r = c.get("/r/" + code, headers=h)
+    assert r.status_code == 200 and f"offro://share-earn/join?ref={code}" in r.text
+    assert f"%2Fr%2F{code}%3Fna%3D1" in r.text                                                  # stays on the short page if the app cannot open it
+    r2 = c.get("/r/" + code, params={"na": "1"}, headers=h)
+    assert "window.location.replace" not in r2.text and 'id="download"' in r2.text
+    assert "isn\u2019t valid" in c.get("/r/NOPE12345", headers=h).text
+    assert "isn\u2019t valid" in c.get("/r/%3Cscript%3E", headers=h).text
+
+
+def test_aasa_also_covers_the_short_path_and_keeps_open():
+    import routers.smart_link as SL
+    comps = SL.build_aasa("ABCDE12345")["applinks"]["details"][0]["components"]
+    assert comps[0]["/"] == "/open" and any(x["/"] == "/r/*" for x in comps)
+
+
 def test_production_open_page_carries_the_code_into_the_app_link_and_play_referrer():
     configure("IN")
     code = code_of(referrer())
@@ -690,6 +735,37 @@ def test_my_activity_returns_only_own_counts_and_share_and_earn_credits(monkeypa
     assert c.get("/user/share-earn/activity").status_code == 401
     SE.save_config("IN", {"enabled": False}, "t")
     assert c.get("/user/share-earn/activity", headers=bearer(a)).json()["credits"]              # past credits stay visible when disabled
+
+
+def test_admin_page_phase12_image_note_no_terms_box_same_look_as_other_modules_and_countries_kept():
+    html = open("templates/admin_dashboard.html", encoding="utf-8").read()
+    sec = html[html.index('id="section-share_earn"'):html.index('Performance by country')]
+    assert "Share image (PNG / JPEG / WebP, up to ~1.5 MB)" in sec                       # the existing instruction is kept
+    assert "Recommended image dimensions: 16:9. Maximum image size: 150 KB." in sec      # the two new requirements are added
+    assert 'id="se_image"' in sec and "seRemoveImage()" in sec and "f.size > 1500000" in html   # upload + validation unchanged
+    assert "se_terms" not in html and "Terms and conditions</label>" not in sec            # the terms entry box is gone
+    assert 'class="page-title"' in sec and 'class="table-wrap"' in sec and 'class="btn-p"' in sec and "pay-tab" in html and "form-label" in sec
+    assert 'class="btn btn-primary"' not in sec
+    fn = html[html.index("async function seSave()"):html.index("async function seSave()") + 900]
+    assert "terms" not in fn.split("share_message")[1].split("}")[0]                      # the form never sends terms
+    as_admin(SUPER)
+    assert [x["country"] for x in c.get("/admin/share-earn/config").json()["countries"]] == ["IN", "JO", "NP", "PH", "SA"]   # countries kept
+
+
+def test_saving_the_form_without_terms_keeps_the_stored_terms_and_the_migration_report_is_read_only():
+    as_admin(SUPER)
+    c.put("/admin/share-earn/config/IN", json={"enabled": True, "points": 5, "max_referrals": 2, "terms": "Custom IN terms"})
+    c.put("/admin/share-earn/config/JO", json={"terms": SE.BUNDLED_TERMS_EN})
+    r = c.put("/admin/share-earn/config/IN", json={"points": 6, "share_message": "Hi"})                    # what the form now sends
+    assert r.json()["terms"] == "Custom IN terms" and r.json()["points"] == 6
+    before = list(fake.share_earn_campaign.find({}))
+    rep = {x["country"]: x for x in SE.terms_migration_report()}
+    assert rep["IN"]["identical_to_app_text"] is False and rep["IN"]["text"] == "Custom IN terms"
+    assert rep["JO"]["identical_to_app_text"] is True
+    assert list(fake.share_earn_campaign.find({})) == before                                                 # nothing changed
+    arb = json.load(open(os.path.join("..", "fe", "lib", "l10n", "app_en.arb"), encoding="utf-8")) if os.path.exists(os.path.join("..", "fe", "lib", "l10n", "app_en.arb")) else None
+    if arb:
+        assert arb["shareEarnTermsText"] == SE.BUNDLED_TERMS_EN                                              # app wording == migrated wording
 
 
 def test_title_and_description_stay_in_the_admin_api_but_are_gone_from_the_admin_form():

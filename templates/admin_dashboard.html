@@ -1105,22 +1105,24 @@ function _secUrl(u) {
   <div id="section-share_earn" class="section">
     <div class="page-title">Rewards Management <span style="font-weight:400;color:#888;font-size:15px">&rsaquo; OffrO Rewards (Share &amp; Earn)</span></div>
     <div id="se_msg" style="display:none;margin-bottom:12px" class="alert"></div>
-    <div class="table-wrap" style="padding:20px;max-width:760px;margin-bottom:20px;">
-      <div id="se_tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px"></div>
+    <div class="table-wrap" style="padding:24px;max-width:760px;margin-bottom:20px;">
+      <h6 style="color:var(--primary);font-weight:700;margin-bottom:14px;"><i class="fas fa-share-nodes"></i> Share &amp; Earn Settings</h6>
+      <p style="color:var(--muted);font-size:12px;margin-bottom:12px;">Each country has its own settings. Customers see the Share &amp; Earn card only in countries where it is enabled.</p>
+      <div id="se_tabs" style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px;border-bottom:1px solid #e3e8e6;"></div>
       <div class="row g-2">
         <div class="col-md-4"><label class="form-label">Status</label>
           <select id="se_enabled" class="form-select"><option value="false">Disabled</option><option value="true">Enabled</option></select></div>
         <div class="col-md-4"><label class="form-label">Points per successful referral</label><input id="se_points" type="number" min="0" class="form-control"></div>
         <div class="col-md-4"><label class="form-label">Max referrals per customer</label><input id="se_max" type="number" min="0" class="form-control"></div>
         <div class="col-12"><label class="form-label">Share message <small class="text-muted">({name} = customer's first name)</small></label><textarea id="se_msg_text" maxlength="1000" rows="3" class="form-control"></textarea></div>
-        <div class="col-12"><label class="form-label">Terms and conditions</label><textarea id="se_terms" maxlength="10000" rows="4" class="form-control"></textarea></div>
         <div class="col-12"><label class="form-label">Share image (PNG / JPEG / WebP, up to ~1.5 MB)</label>
           <input id="se_image" type="file" accept="image/png,image/jpeg,image/webp" class="form-control">
+          <div style="margin-top:4px;font-size:12px;color:var(--muted)">Recommended image dimensions: 16:9. Maximum image size: 150 KB.</div>
           <div style="margin-top:6px;font-size:13px"><span id="se_image_state" class="text-muted"></span>
             <a href="#" id="se_image_remove" onclick="seRemoveImage();return false" style="margin-left:10px;display:none">Remove image</a></div></div>
       </div>
-      <div style="margin-top:14px;font-size:13px;color:#666">Rewards are paid only for new customers who register and verify their mobile OTP within 30 days of opening the link. Points and limit are locked per referral when it is attributed, so changing them affects only later referrals.</div>
-      <button class="btn btn-primary" style="margin-top:12px" onclick="seSave()"><i class="fas fa-save"></i> Save <span id="se_save_iso"></span></button>
+      <div style="margin-top:14px;font-size:12px;color:var(--muted)">The terms and conditions and the Arabic share message are managed in Translations (keys <b>shareEarnTermsText</b> and <b>shareEarnShareMessage</b>). Rewards are paid only for new customers who register and verify their mobile OTP within 30 days of opening the link. Points and limit are locked per referral when it is attributed, so changing them affects only later referrals.</div>
+      <button class="btn-p" style="margin-top:14px;padding:8px 18px;font-size:13px" onclick="seSave()"><i class="fas fa-save"></i> Save <span id="se_save_iso"></span></button>
     </div>
     <h6 style="color:var(--primary);font-weight:700;margin:6px 0 10px">Performance by country</h6>
     <div class="table-wrap" style="margin-bottom:20px"><table class="table"><thead><tr><th>Country</th><th>Status</th><th>Shared</th><th>Opened</th><th>Attributed</th><th>Registered</th><th>Pending</th><th>Rejected</th><th>Points awarded</th></tr></thead><tbody id="se_perf"></tbody></table></div>
@@ -2260,14 +2262,14 @@ async function loadShareEarn() {
 }
 function seTabs() {
   document.getElementById("se_tabs").innerHTML = _se.countries.map(c =>
-    '<button type="button" class="btn btn-sm ' + (c.country === _se.iso ? "btn-primary" : "btn-outline-secondary") + '" onclick="seSelect(\'' + c.country + '\')">' + c.country + (c.effective ? " \u2713" : "") + '</button>').join("");
+    '<button type="button" class="pay-tab' + (c.country === _se.iso ? " active" : "") + '" onclick="seSelect(\'' + c.country + '\')">' + c.country + (c.effective ? " \u2713" : "") + '</button>').join("");
 }
 function seSelect(iso) { _se.iso = iso; seTabs(); seFill(); }
 function seFill() {
   const c = _se.countries.find(x => x.country === _se.iso) || {}; _se.image = null;
   document.getElementById("se_enabled").value = c.enabled ? "true" : "false";
   document.getElementById("se_points").value = c.points || 0; document.getElementById("se_max").value = c.max_referrals || 0;
-  document.getElementById("se_msg_text").value = c.share_message || ""; document.getElementById("se_terms").value = c.terms || "";
+  document.getElementById("se_msg_text").value = c.share_message || "";
   document.getElementById("se_image").value = "";
   document.getElementById("se_image_state").textContent = c.has_image ? "An image is set." : "No image set.";
   document.getElementById("se_image_remove").style.display = c.has_image ? "inline" : "none";
@@ -2282,7 +2284,7 @@ document.addEventListener("change", function (ev) {
 function seRemoveImage() { _se.image = ""; document.getElementById("se_image_state").textContent = "The image will be removed when you save."; }
 async function seSave() {
   const body = {enabled: document.getElementById("se_enabled").value === "true", points: parseInt(document.getElementById("se_points").value || "0", 10),
-    max_referrals: parseInt(document.getElementById("se_max").value || "0", 10), share_message: document.getElementById("se_msg_text").value, terms: document.getElementById("se_terms").value};
+    max_referrals: parseInt(document.getElementById("se_max").value || "0", 10), share_message: document.getElementById("se_msg_text").value};
   if (_se.image !== null) body.share_image = _se.image;
   try {
     const r = await fetch("/admin/share-earn/config/" + _se.iso, {method: "PUT", credentials: "include", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
