@@ -691,7 +691,7 @@ def customer_view(account: dict, make_link) -> dict:
     link = make_link(code)
     msg = cfg["share_message"].replace("{name}", first_name(account) or "A friend")
     return {"enabled": True, "country": iso, "share_message": msg,
-            "share_text": "\n".join(x for x in (msg, link, "Referral code: " + code) if x), "terms": cfg["terms"], "points": cfg["points"], "max_referrals": cfg["max_referrals"],
+            "share_text": "\n".join(x for x in (msg, link) if x), "terms": cfg["terms"], "points": cfg["points"], "max_referrals": cfg["max_referrals"],
             "shared": db[C_SHARES].count_documents({"account_id": aid}), "registered": registered, "limit_reached": reached,
             "referral_code": code, "referral_link": link, "image_path": f"/share-earn/image/{iso}?v={cfg['image_version']}" if cfg["has_image"] else "",
             "recent": recent}

@@ -167,7 +167,7 @@ def test_customer_view_shows_the_countrys_campaign_counters_and_link():
     assert v["enabled"] and v["points"] == 50 and v["max_referrals"] == 3 and v["shared"] == 0 and v["registered"] == 0
     assert v["limit_reached"] is False and v["referral_link"].endswith("ref=" + v["referral_code"])
     assert "title" not in v and "description" not in v                      # hidden from customers (stored values and the admin API keep them)
-    assert v["share_text"].endswith("Referral code: " + v["referral_code"]) and v["referral_link"] in v["share_text"]
+    assert v["share_text"].endswith(v["referral_link"]) and "Referral code" not in v["share_text"]       # the code is not in the shared text
     assert v["share_message"] == "Asha invites you to OffrO" and v["referral_link"] in v["share_text"]
     assert c.get("/user/share-earn", headers=bearer(a)).json()["referral_code"] == v["referral_code"]          # stable per customer
     assert c.get("/user/share-earn").status_code == 401
@@ -193,6 +193,22 @@ def test_staging_links_use_the_staging_domain_and_everything_else_the_production
     assert RS.link_base() == "https://theoffro.com" and RS.referral_link("ABCD2345") == "https://theoffro.com/open?ref=ABCD2345"
     monkeypatch.setattr(AE, "status", lambda: {"classification": "unknown"})
     assert RS.link_base() == "https://theoffro.com"
+
+
+def test_branded_staging_base_is_used_only_when_safe(monkeypatch):
+    from services import app_environment as AE
+    monkeypatch.setattr(AE, "status", lambda: {"classification": "staging"})
+    monkeypatch.setenv("RAILWAY_PUBLIC_DOMAIN", "offro-backend-staging-d375.up.railway.app")
+    monkeypatch.setenv("SHARE_EARN_STAGING_LINK_BASE", "https://staging.theoffro.com/")
+    assert RS.link_base() == "https://staging.theoffro.com"
+    assert RS.referral_link("ABCD2345") == "https://staging.theoffro.com/share-earn/join?ref=ABCD2345"
+    for bad in ("https://theoffro.com", "http://staging.theoffro.com", "https://www.theoffro.com", "https://staging.theoffro.com/x",
+                "https://u:p@staging.theoffro.com", "https://staging.theoffro.com:8443", "staging.theoffro.com"):
+        monkeypatch.setenv("SHARE_EARN_STAGING_LINK_BASE", bad)
+        assert RS.link_base() == "https://offro-backend-staging-d375.up.railway.app", bad      # unsafe value ignored -> staging domain
+    monkeypatch.setenv("SHARE_EARN_STAGING_LINK_BASE", "https://staging.theoffro.com")
+    monkeypatch.setattr(AE, "status", lambda: {"classification": "production"})
+    assert RS.link_base() == "https://theoffro.com"                      # production never uses the staging override
 
 
 # ── shared counter ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -592,6 +608,20 @@ def test_the_staging_host_keeps_open_closed_but_serves_the_join_page():
     assert f"offro://share-earn/join?ref={code}" in r.text and "referrer=ref%3D" + code in r.text
     assert "apps.apple.com" in r.text and "replace(\"https://apps.apple.com" not in r.text          # no automatic App Store redirect on the join page
     assert fake.referral_opens.count_documents({}) == 1
+
+
+def test_join_page_stays_on_the_page_when_the_app_cannot_open_instead_of_jumping_to_play():
+    configure("IN")
+    code = code_of(referrer())
+    h = {"host": "offro-backend-staging-d375.up.railway.app", "user-agent": "x"}
+    r = c.get("/share-earn/join", params={"ref": code}, headers=h)
+    stay = f"https%3A%2F%2Foffro-backend-staging-d375.up.railway.app%2Fshare-earn%2Fjoin%3Fref%3D{code}%26na%3D1"
+    assert f"S.browser_fallback_url={stay}" in r.text and "window.location.replace" in r.text
+    r2 = c.get("/share-earn/join", params={"ref": code, "na": "1"}, headers=h)               # returned here: no auto-open loop
+    assert r2.status_code == 200 and "window.location.replace" not in r2.text and 'id="open"' in r2.text
+    assert "Get it on Google Play" in r2.text                                                  # manual store buttons stay available
+    bad = c.get("/share-earn/join", params={"ref": code}, headers={"host": "evil.com/x", "user-agent": "x"})
+    assert "evil.com" not in bad.text
 
 
 def test_join_page_states_are_friendly_for_invalid_and_inactive_links():

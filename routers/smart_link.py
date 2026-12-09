@@ -133,8 +133,10 @@ def _scheme_url(ref: str, ts: int = 0) -> str:
     return f"{APP_SCHEME}://share-earn/join?ref={ref}" + (f"&t={ts}" if ts else "")
 
 
-def _android_scheme_intent_url(ref: str, ts: int = 0):
-    fallback = quote(_play_url(ref, ts), safe="")
+def _android_scheme_intent_url(ref: str, ts: int = 0, stay_url: str = ""):
+    """`stay_url`: when the app cannot open the link, Chrome returns to this page (with ?na=1, which disables the auto-open) instead of
+    jumping to a Google Play listing that may not exist for this build. Without it the old Play fallback is used."""
+    fallback = quote(stay_url or _play_url(ref, ts), safe="")
     q = f"?ref={ref}" + (f"&t={ts}" if ts else "")
     return f"intent://share-earn/join{q}#Intent;scheme={APP_SCHEME};package={ANDROID_PACKAGE};S.browser_fallback_url={fallback};end"
 
@@ -161,7 +163,7 @@ REFERRAL_TEXT = {
 }
 
 
-def render_referral(ref: str, state: str, ts: int = 0, join: bool = False):
+def render_referral(ref: str, state: str, ts: int = 0, join: bool = False, stay_url: str = "", no_auto: bool = False):
     """Friendly landing page for a Share & Earn link. `join` = the /share-earn/join page (staging-safe: custom-scheme open button,
     no automatic App Store redirect because the installed app is not opened by this host's URL). Otherwise the /open page."""
     ref = clean_ref(ref)
@@ -170,14 +172,14 @@ def render_referral(ref: str, state: str, ts: int = 0, join: bool = False):
     ref_for_links = ref if state == "valid" else ""
     title, text = REFERRAL_TEXT[state]
     if join and ref_for_links:
-        android = _android_scheme_intent_url(ref_for_links, ts)
+        android = _android_scheme_intent_url(ref_for_links, ts, stay_url)
         open_href = _scheme_url(ref_for_links, ts)
     else:
         android = _android_intent_url(ref_for_links, ts)
         open_href = android
     page_url = f"https://{LINK_HOST}{OPEN_PATH}"
     auto = ""
-    if state == "valid":
+    if state == "valid" and not no_auto:
         ios = "" if join else f'else if (/iPhone|iPad|iPod/i.test(ua)) {{ window.location.replace({_json.dumps(APP_STORE_URL)}); }}'
         auto = f"""<script>
 (function(){{
@@ -248,7 +250,7 @@ def _client_ip(request: Request) -> str:
     return fwd or (request.client.host if request.client else "")
 
 
-def _referral_page(request: Request, ref: str, join: bool):
+def _referral_page(request: Request, ref: str, join: bool, no_auto: bool = False):
     """Shared by /open?ref= (production link) and /share-earn/join?ref= (staging-safe link)."""
     import time
     code = clean_ref(ref)
@@ -263,7 +265,13 @@ def _referral_page(request: Request, ref: str, join: bool):
             _se.record_open(code, _client_ip(request), request.headers.get("user-agent", ""))
     except Exception:
         state = "invalid"
-    return HTMLResponse(content=render_referral(code, state, int(time.time()), join=join), headers={"Cache-Control": "no-store"})
+    stay = ""
+    if join:
+        host = (request.headers.get("host") or "").strip().lower()
+        if re.match(r"^[a-z0-9.-]+$", host):
+            stay = f"https://{host}{JOIN_PATH}?ref={code}&na=1"
+    return HTMLResponse(content=render_referral(code, state, int(time.time()), join=join, stay_url=stay, no_auto=no_auto),
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get(OPEN_PATH, response_class=HTMLResponse, include_in_schema=False)
@@ -275,6 +283,6 @@ def open_offro(request: Request, ref: str = ""):
 
 
 @router.get(JOIN_PATH, response_class=HTMLResponse, include_in_schema=False)
-def join_offro(request: Request, ref: str = ""):
+def join_offro(request: Request, ref: str = "", na: str = ""):
     """Share & Earn link for hosts where /open is deliberately closed (staging). Same behaviour, never an App Store auto-redirect."""
-    return _referral_page(request, ref, join=True)
+    return _referral_page(request, ref, join=True, no_auto=(na == "1"))
