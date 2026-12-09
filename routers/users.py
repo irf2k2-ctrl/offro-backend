@@ -1524,6 +1524,23 @@ def redemption_history(user=Depends(get_current_user)):
         })
     return result
 
+@router.get("/wallet/vouchers")
+def my_vouchers(user=Depends(get_current_user)):
+    """The customer's OWN allocated gift vouchers: only requests Admin has FULFILLED (status `fulfilled`, with the provider and code).
+    Pending requests are not vouchers yet and are never returned here. Read-only; nothing here creates or changes a request, a voucher
+    or a balance. (Request history stays with the existing withdraw_requests data and the Redeem flow.)"""
+    rows = list(db.withdraw_requests.find({"user_id": str(user["_id"]), "status": "fulfilled"}).sort("_id", -1).limit(50))
+    return [{
+        "status": "fulfilled",
+        "points": int(r.get("points") or 0),
+        "voucher_value": r.get("voucher_value"),
+        "currency_symbol": r.get("currency_symbol") or "",
+        "voucher_type": r.get("voucher_type", ""),
+        "voucher_code": r.get("voucher_code", ""),
+        "date": str(r.get("fulfilled_at") or "")[:16],
+    } for r in rows]
+
+
 @router.get("/wallet/history")
 def wallet_transaction_history(user=Depends(get_current_user)):
     user_id = str(user["_id"])

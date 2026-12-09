@@ -1112,8 +1112,6 @@ function _secUrl(u) {
           <select id="se_enabled" class="form-select"><option value="false">Disabled</option><option value="true">Enabled</option></select></div>
         <div class="col-md-4"><label class="form-label">Points per successful referral</label><input id="se_points" type="number" min="0" class="form-control"></div>
         <div class="col-md-4"><label class="form-label">Max referrals per customer</label><input id="se_max" type="number" min="0" class="form-control"></div>
-        <div class="col-12"><label class="form-label">Title</label><input id="se_title" maxlength="80" class="form-control"></div>
-        <div class="col-12"><label class="form-label">Description</label><textarea id="se_desc" maxlength="300" rows="2" class="form-control"></textarea></div>
         <div class="col-12"><label class="form-label">Share message <small class="text-muted">({name} = customer's first name)</small></label><textarea id="se_msg_text" maxlength="1000" rows="3" class="form-control"></textarea></div>
         <div class="col-12"><label class="form-label">Terms and conditions</label><textarea id="se_terms" maxlength="10000" rows="4" class="form-control"></textarea></div>
         <div class="col-12"><label class="form-label">Share image (PNG / JPEG / WebP, up to ~1.5 MB)</label>
@@ -2269,7 +2267,6 @@ function seFill() {
   const c = _se.countries.find(x => x.country === _se.iso) || {}; _se.image = null;
   document.getElementById("se_enabled").value = c.enabled ? "true" : "false";
   document.getElementById("se_points").value = c.points || 0; document.getElementById("se_max").value = c.max_referrals || 0;
-  document.getElementById("se_title").value = c.title || ""; document.getElementById("se_desc").value = c.description || "";
   document.getElementById("se_msg_text").value = c.share_message || ""; document.getElementById("se_terms").value = c.terms || "";
   document.getElementById("se_image").value = "";
   document.getElementById("se_image_state").textContent = c.has_image ? "An image is set." : "No image set.";
@@ -2285,8 +2282,7 @@ document.addEventListener("change", function (ev) {
 function seRemoveImage() { _se.image = ""; document.getElementById("se_image_state").textContent = "The image will be removed when you save."; }
 async function seSave() {
   const body = {enabled: document.getElementById("se_enabled").value === "true", points: parseInt(document.getElementById("se_points").value || "0", 10),
-    max_referrals: parseInt(document.getElementById("se_max").value || "0", 10), title: document.getElementById("se_title").value,
-    description: document.getElementById("se_desc").value, share_message: document.getElementById("se_msg_text").value, terms: document.getElementById("se_terms").value};
+    max_referrals: parseInt(document.getElementById("se_max").value || "0", 10), share_message: document.getElementById("se_msg_text").value, terms: document.getElementById("se_terms").value};
   if (_se.image !== null) body.share_image = _se.image;
   try {
     const r = await fetch("/admin/share-earn/config/" + _se.iso, {method: "PUT", credentials: "include", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});

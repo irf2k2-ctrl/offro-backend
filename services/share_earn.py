@@ -58,6 +58,7 @@ C_COUNTERS = "referral_counters"
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # no 0/O/1/I: codes are typed by hand on iPhone
 CODE_LEN = 8
 _CODE_RE = re.compile(r"^[A-Z0-9]{6,12}$")
+CLAIM_LEASE_SECONDS = 60                                  # a claim reservation is a lease; only an EXPIRED lease can be taken over
 STALE_CREDIT_SECONDS = 120                                # a "crediting" record older than this may be resumed
 
 LIMITS = {"title": 80, "description": 300, "share_message": 1000, "terms": 10000}
@@ -88,8 +89,54 @@ def ensure_indexes() -> None:
     db[C_REFERRALS].create_index([("recipient_account_id", 1)], unique=True, name="referrals_recipient_account")
     db[C_REFERRALS].create_index([("recipient_phone_hash", 1)], unique=True, name="referrals_recipient_phone")
     db[C_REFERRALS].create_index([("referrer_id", 1), ("status", 1)], name="referrals_referrer_status")
+    ensure_claim_index()
     # Duplicate-credit guard at database level: at most one SHARE_AND_EARN transaction per referral.
     db["point_transactions"].create_index([("referral_id", 1)], unique=True, sparse=True, name="point_tx_referral")
+
+
+CLAIM_INDEX_NAME = "referrals_claim"
+
+
+def preflight_claim_index() -> dict:
+    """READ-ONLY report on the referrals collection before the unique claim index is built. Never modifies or deletes anything.
+      legacy_without_claim_id : referral documents with no usable claim id (they are simply outside the partial index);
+      duplicate_claim_ids     : claim ids that already have MORE THAN ONE referral (these would make the unique index impossible)."""
+    legacy = db[C_REFERRALS].count_documents({"claim_id": {"$not": {"$type": "string"}}})
+    dups = []
+    for row in db[C_REFERRALS].aggregate([
+        {"$match": {"claim_id": {"$type": "string"}}},
+        {"$group": {"_id": "$claim_id", "count": {"$sum": 1}, "referral_ids": {"$push": "$_id"}}},
+        {"$match": {"count": {"$gt": 1}}},
+        {"$sort": {"_id": 1}},
+    ]):
+        dups.append({"claim_id": row["_id"], "count": row["count"], "referral_ids": [str(x) for x in row["referral_ids"]]})
+    return {"legacy_without_claim_id": legacy, "duplicate_claim_ids": dups}
+
+
+def ensure_claim_index() -> dict:
+    """One claim -> one referral, enforced by the database (the last line of defence behind the reservation lease).
+    PARTIAL unique index: it covers only documents whose claim_id is a string, so older documents without one can never collide with each
+    other, while every real claim id stays unique. If duplicate claim ids already exist the index is NOT built (and nothing is changed):
+    the duplicates are reported for you to review; the lease logic keeps protecting new registrations meanwhile, and the index is
+    retried at the next start-up once the data is reviewed."""
+    report = preflight_claim_index()
+    report["index"] = "created"
+    if report["duplicate_claim_ids"]:
+        report["index"] = "skipped_duplicates"
+        msg = "; ".join(f"claim {d['claim_id']} has {d['count']} referrals ({', '.join(d['referral_ids'])})" for d in report["duplicate_claim_ids"][:20])
+        log.error("share_earn: unique claim index NOT created, duplicate claim ids found: %s", msg)
+        print(f"⚠️  Share & Earn: unique claim index skipped; duplicate claim ids in referrals: {msg}")
+        return report
+    try:
+        db[C_REFERRALS].create_index([("claim_id", 1)], unique=True, name=CLAIM_INDEX_NAME,
+                                     partialFilterExpression={"claim_id": {"$type": "string"}})
+    except Exception as e:                                                   # e.g. an index of that name with other options already exists
+        report["index"] = "failed:" + type(e).__name__
+        log.error("share_earn: claim index not created (%s)", type(e).__name__)
+        print(f"⚠️  Share & Earn: claim index not created ({type(e).__name__})")
+    if report["legacy_without_claim_id"]:
+        print(f"ℹ️  Share & Earn: {report['legacy_without_claim_id']} referral record(s) have no claim_id (left untouched, outside the index)")
+    return report
 
 
 def ensure_indexes_safe() -> bool:
@@ -424,15 +471,63 @@ def create_claim(code: str, install_id: str = "", opened_at=None, now: Optional[
 
 
 def _resolve_claim(code: str, claim_id: str, now: datetime) -> Optional[dict]:
+    """The claim a registration presents (any state: whether it is still free is decided atomically by `_reserve_claim`)."""
     code = normalize_code(code)
     cid = re.sub(r"[^a-f0-9]", "", str(claim_id or "").lower())[:64]
     if cid:
         c = db[C_CLAIMS].find_one({"claim_id": cid})
-        if c and (not code or c["code"] == code) and not c.get("used_by"):
+        if c and (not code or c["code"] == code):
             return c
         if c is None and not code:
             return None
     return create_claim(code, now=now) if code else None
+
+
+def _referral_for_claim(claim_id: str) -> Optional[dict]:
+    return db[C_REFERRALS].find_one({"claim_id": claim_id}, {"recipient_account_id": 1})
+
+
+def _reserve_claim(claim_id: str, account_id: str, now: datetime) -> Optional[str]:
+    """Take a claim for ONE recipient with a LEASE. A single conditional update that matches only while the claim is free, or while a
+    previous reservation's lease has EXPIRED (that registration crashed or was abandoned). A live reservation (lease in the future) can
+    never be taken. Returns this reservation's token, or None when the claim is not available.
+
+    Crash recovery: when an expired reservation is taken over, a referral that the crashed process managed to insert before dying is
+    honoured (the claim is committed to that recipient) and the takeover is refused, so one claim still means one referral."""
+    token = uuid.uuid4().hex
+    before = db[C_CLAIMS].find_one_and_update(
+        {"claim_id": claim_id, "$or": [{"used_by": None}, {"state": "reserved", "lease_expires_at": {"$lt": now}}]},
+        {"$set": {"used_by": account_id, "state": "reserved", "reservation_token": token, "reserved_at": now,
+                  "lease_expires_at": now + timedelta(seconds=CLAIM_LEASE_SECONDS)}})
+    if before is None:
+        return None
+    if before.get("used_by") is not None:                                   # took over an abandoned reservation
+        done = _referral_for_claim(claim_id)
+        if done:
+            _commit_claim(claim_id, token, done["recipient_account_id"])
+            return None
+    return token
+
+
+def _hold_claim(claim_id: str, token: str, now: datetime) -> bool:
+    """Confirm (and extend) our lease right before the referral is written. False = the reservation was lost; do nothing further."""
+    return db[C_CLAIMS].update_one({"claim_id": claim_id, "reservation_token": token, "state": "reserved"},
+                                   {"$set": {"lease_expires_at": now + timedelta(seconds=CLAIM_LEASE_SECONDS)}}).matched_count == 1
+
+
+def _commit_claim(claim_id: str, token: str, recipient_id: str) -> None:
+    """The claim now has its referral: mark it permanently used (only by the holder of this reservation)."""
+    db[C_CLAIMS].update_one({"claim_id": claim_id, "reservation_token": token},
+                            {"$set": {"state": "committed", "used_by": recipient_id}, "$unset": {"lease_expires_at": "", "reservation_token": ""}})
+
+
+def _release_claim(claim_id: str, token: str) -> None:
+    """Give the claim back when this registration ended WITHOUT a referral record. Only the holder of the reservation can release it."""
+    try:
+        db[C_CLAIMS].update_one({"claim_id": claim_id, "reservation_token": token, "state": "reserved"},
+                                {"$set": {"used_by": None, "state": "free"}, "$unset": {"lease_expires_at": "", "reservation_token": ""}})
+    except Exception as e:
+        log.error("share_earn claim release failed (%s)", type(e).__name__)
 
 
 # ── registration hook ───────────────────────────────────────────────────────────────────────────────────────────
@@ -457,34 +552,57 @@ def on_register(account: dict, *, code="", claim_id="", previously_registered: b
     now = now or _now()
     if not normalize_code(code) and not str(claim_id or "").strip():
         return {"applied": False, "status": "none"}
+    aid = str(account["_id"])
+    if db[C_REFERRALS].find_one({"recipient_account_id": aid}, {"_id": 1}):
+        return {"applied": False, "status": "already_attributed"}           # a retry, or a second referrer: the first attribution stands
     claim = _resolve_claim(code, claim_id, now)
     if not claim:
         return {"applied": False, "status": "invalid_code"}
-    recipient_iso = account_country(account)
-    referrer = db.accounts.find_one({"_id": _oid(claim["referrer_id"])}) if _oid(claim["referrer_id"]) else None
-    status, reason = "pending", ""
-    if previously_registered:
-        status, reason = "rejected", "previously_registered"
-    elif str(account["_id"]) == str(claim["referrer_id"]) or (referrer and phone_hash(referrer) == phone_hash(account, recipient_iso)):
-        status, reason = "rejected", "self_referral"
-    elif claim["expires_at"] <= now:
-        status, reason = "rejected", "attribution_expired"
-    elif not recipient_iso or recipient_iso != claim["referrer_country"]:
-        status, reason = "rejected", "country_mismatch"
-    elif not (claim.get("locked") or {}).get("enabled"):
-        status, reason = "rejected", "campaign_disabled"
-    locked = claim.get("locked") or {}
-    doc = {"_id": ObjectId(), "code": claim["code"], "referrer_id": claim["referrer_id"], "referrer_country": claim["referrer_country"],
-           "recipient_account_id": str(account["_id"]), "recipient_phone_hash": phone_hash(account, recipient_iso),
-           "recipient_phone_masked": mask_phone(account), "recipient_country": recipient_iso, "claim_id": claim["claim_id"],
-           "opened_at": claim["opened_at"], "attributed_at": now, "expires_at": claim["expires_at"], "locked": locked,
-           "status": status, "reason": reason, "points": int(locked.get("points") or 0), "created_at": now, "credited_at": None}
+    token = _reserve_claim(claim["claim_id"], aid, now)
+    if not token:
+        return {"applied": False, "status": "claim_used"}                   # another registration holds or already used this claim
     try:
+        recipient_iso = account_country(account)
+        referrer = db.accounts.find_one({"_id": _oid(claim["referrer_id"])}) if _oid(claim["referrer_id"]) else None
+        status, reason = "pending", ""
+        if previously_registered:
+            status, reason = "rejected", "previously_registered"
+        elif aid == str(claim["referrer_id"]) or (referrer and phone_hash(referrer) == phone_hash(account, recipient_iso)):
+            status, reason = "rejected", "self_referral"
+        elif claim["expires_at"] <= now:
+            status, reason = "rejected", "attribution_expired"
+        elif not recipient_iso or recipient_iso != claim["referrer_country"]:
+            status, reason = "rejected", "country_mismatch"
+        elif not (claim.get("locked") or {}).get("enabled"):
+            status, reason = "rejected", "campaign_disabled"
+        locked = claim.get("locked") or {}
+        doc = {"_id": ObjectId(), "code": claim["code"], "referrer_id": claim["referrer_id"], "referrer_country": claim["referrer_country"],
+               "recipient_account_id": aid, "recipient_phone_hash": phone_hash(account, recipient_iso),
+               "recipient_phone_masked": mask_phone(account), "recipient_country": recipient_iso, "claim_id": claim["claim_id"],
+               "opened_at": claim["opened_at"], "attributed_at": now, "expires_at": claim["expires_at"], "locked": locked,
+               "status": status, "reason": reason, "points": int(locked.get("points") or 0), "created_at": now, "credited_at": None}
+        if not _hold_claim(claim["claim_id"], token, now):                  # lease lost (we were too slow): never write without it
+            return {"applied": False, "status": "claim_used"}
         db[C_REFERRALS].insert_one(doc)
     except DuplicateKeyError:
-        return {"applied": False, "status": "already_attributed"}          # one referrer per recipient: the first attribution stands
-    db[C_CLAIMS].update_one({"claim_id": claim["claim_id"], "used_by": None}, {"$set": {"used_by": str(account["_id"])}})
-    return {"applied": status == "pending", "status": status if status != "pending" else "pending"}
+        # Either this recipient is already attributed, or this claim already has its referral (unique indexes on both).
+        if db[C_REFERRALS].find_one({"recipient_account_id": aid}, {"_id": 1}):
+            _release_claim(claim["claim_id"], token)                        # no referral for THIS claim: give it back
+            return {"applied": False, "status": "already_attributed"}       # one referrer per recipient: the first attribution stands
+        done = _referral_for_claim(claim["claim_id"])
+        if done:
+            _commit_claim(claim["claim_id"], token, done["recipient_account_id"])
+        else:
+            _release_claim(claim["claim_id"], token)
+        return {"applied": False, "status": "claim_used"}
+    except Exception:
+        _release_claim(claim["claim_id"], token)
+        raise
+    try:
+        _commit_claim(claim["claim_id"], token, aid)
+    except Exception as e:                                                  # the referral exists; a later takeover will commit it
+        log.error("share_earn claim commit deferred (%s)", type(e).__name__)
+    return {"applied": status == "pending", "status": status}
 
 
 # ── the credit (separate from the QR credit) ────────────────────────────────────────────────────────────────────
@@ -556,7 +674,8 @@ def on_verified_login(account: dict, proof_kind: str, now: Optional[datetime] = 
 
 
 # ── customer view ───────────────────────────────────────────────────────────────────────────────────────────────
-def customer_view(account: dict, link_base: str) -> dict:
+def customer_view(account: dict, make_link) -> dict:
+    """`make_link(code)` builds the shared URL (production /open, staging /share-earn/join)."""
     iso = account_country(account)
     if not iso:
         return {"enabled": False}
@@ -569,10 +688,10 @@ def customer_view(account: dict, link_base: str) -> dict:
     code = ensure_code(account)
     registered = credited_count(aid)
     reached = registered >= int(cfg["max_referrals"])
-    link = f"{link_base.rstrip('/')}/open?ref={code}"
+    link = make_link(code)
     msg = cfg["share_message"].replace("{name}", first_name(account) or "A friend")
-    return {"enabled": True, "country": iso, "title": cfg["title"], "description": cfg["description"], "share_message": msg,
-            "share_text": (msg + "\n" + link).strip(), "terms": cfg["terms"], "points": cfg["points"], "max_referrals": cfg["max_referrals"],
+    return {"enabled": True, "country": iso, "share_message": msg,
+            "share_text": "\n".join(x for x in (msg, link, "Referral code: " + code) if x), "terms": cfg["terms"], "points": cfg["points"], "max_referrals": cfg["max_referrals"],
             "shared": db[C_SHARES].count_documents({"account_id": aid}), "registered": registered, "limit_reached": reached,
             "referral_code": code, "referral_link": link, "image_path": f"/share-earn/image/{iso}?v={cfg['image_version']}" if cfg["has_image"] else "",
             "recent": recent}
@@ -603,3 +722,15 @@ def report(country: str = "", limit: int = 200) -> dict:
                      "points": int(r.get("points") or 0) if r.get("status") == "credited" else 0, "attributed_at": _iso(r.get("attributed_at")),
                      "opened_at": _iso(r.get("opened_at")), "credited_at": _iso(r.get("credited_at"))})
     return {"countries": perf, "referrals": rows}
+
+
+def activity(account: dict) -> dict:
+    """My Activity > Share & Earn: only this customer's own counts and Share & Earn credits (SOURCE rows), never QR or voucher activity."""
+    aid = str(account["_id"])
+    credits = [{"points": int(t.get("points", 0)), "date": _iso(t.get("created_at"))}
+               for t in db["point_transactions"].find({"user_id": aid, "source": SOURCE}).sort("created_at", -1).limit(100)]
+    iso = account_country(account)
+    cfg = get_config(iso) if iso else dict(DEFAULT_CONFIG, effective=False)
+    return {"enabled": bool(cfg.get("effective")), "shared": db[C_SHARES].count_documents({"account_id": aid}), "registered": credited_count(aid),
+            "max_referrals": int(cfg.get("max_referrals") or 0), "limit_reached": limit_reached(account, cfg) if cfg.get("effective") else False,
+            "points_earned": sum(c["points"] for c in credits), "credits": credits}

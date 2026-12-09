@@ -108,22 +108,112 @@ def clean_ref(value) -> str:
     return c if _REF_RE.match(c) else ""
 
 
-def _play_url(ref: str = "") -> str:
-    # Google Play hands the `referrer` value to the installed app (Play Install Referrer), so the code can survive the install.
-    return PLAY_STORE_URL + ("&referrer=" + quote("ref=" + ref, safe="") if ref else "")
+def _play_url(ref: str = "", ts: int = 0) -> str:
+    # Google Play hands the `referrer` value to the installed app (Play Install Referrer), so the code (and the server time of this
+    # open, which starts the 30-day window) survives the install.
+    if not ref:
+        return PLAY_STORE_URL
+    return PLAY_STORE_URL + "&referrer=" + quote(f"ref={ref}" + (f"&t={ts}" if ts else ""), safe="")
 
 
-def _android_intent_url(ref: str = ""):
-    fallback = quote(_play_url(ref), safe="")
-    return (f"intent://{LINK_HOST}{OPEN_PATH}"
+def _android_intent_url(ref: str = "", ts: int = 0):
+    fallback = quote(_play_url(ref, ts), safe="")
+    q = f"?ref={ref}" + (f"&t={ts}" if ts else "") if ref else ""
+    return (f"intent://{LINK_HOST}{OPEN_PATH}{q}"
             f"#Intent;scheme=https;package={ANDROID_PACKAGE};"
             f"S.browser_fallback_url={fallback};end")
 
 
-def render_landing(ref: str = ""):
+APP_SCHEME = "offro"
+JOIN_PATH = "/share-earn/join"
+
+
+def _scheme_url(ref: str, ts: int = 0) -> str:
+    """Custom-scheme link the installed app handles (used on the join page, whose host is not a verified App Link domain)."""
+    return f"{APP_SCHEME}://share-earn/join?ref={ref}" + (f"&t={ts}" if ts else "")
+
+
+def _android_scheme_intent_url(ref: str, ts: int = 0):
+    fallback = quote(_play_url(ref, ts), safe="")
+    q = f"?ref={ref}" + (f"&t={ts}" if ts else "")
+    return f"intent://share-earn/join{q}#Intent;scheme={APP_SCHEME};package={ANDROID_PACKAGE};S.browser_fallback_url={fallback};end"
+
+
+_STYLE = """<style>
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#fdfbf6;color:#1a2e27}
+.card{max-width:420px;margin:32px auto;background:#fff;border-radius:22px;overflow:hidden;box-shadow:0 5px 16px rgba(0,0,0,.09)}
+.body{padding:28px 20px 24px;text-align:center}
+h1{font-size:26px;margin:0 0 6px}
+p{margin:0 0 16px;color:#5f6f68}
+a.btn{display:block;text-align:center;padding:13px;border-radius:12px;margin-top:10px;font-weight:700;text-decoration:none}
+.primary{background:#3e5f55;color:#fff}
+.secondary{border:1px solid #3e5f55;color:#3e5f55}
+.note{font-size:13px;color:#7b8a83;margin-top:14px}
+</style>"""
+
+REFERRAL_TEXT = {
+    "valid": ("You\u2019re invited to OffrO",
+              "A friend invited you to OffrO. Install or open the app and register with your mobile number \u2014 your invitation is saved automatically."),
+    "invalid": ("This invitation link isn\u2019t valid",
+                "The link may have been copied incorrectly. You can still download OffrO and discover offers near you."),
+    "unavailable": ("This invitation isn\u2019t active right now",
+                    "The offer attached to this link is not available at the moment. You can still download OffrO and discover offers near you."),
+}
+
+
+def render_referral(ref: str, state: str, ts: int = 0, join: bool = False):
+    """Friendly landing page for a Share & Earn link. `join` = the /share-earn/join page (staging-safe: custom-scheme open button,
+    no automatic App Store redirect because the installed app is not opened by this host's URL). Otherwise the /open page."""
     ref = clean_ref(ref)
+    state = state if state in REFERRAL_TEXT else "invalid"
     e = _html.escape
-    intent = e(_android_intent_url(ref), quote=True)
+    ref_for_links = ref if state == "valid" else ""
+    title, text = REFERRAL_TEXT[state]
+    if join and ref_for_links:
+        android = _android_scheme_intent_url(ref_for_links, ts)
+        open_href = _scheme_url(ref_for_links, ts)
+    else:
+        android = _android_intent_url(ref_for_links, ts)
+        open_href = android
+    page_url = f"https://{LINK_HOST}{OPEN_PATH}"
+    auto = ""
+    if state == "valid":
+        ios = "" if join else f'else if (/iPhone|iPad|iPod/i.test(ua)) {{ window.location.replace({_json.dumps(APP_STORE_URL)}); }}'
+        auto = f"""<script>
+(function(){{
+  var ua = navigator.userAgent || "";
+  if (/Android/i.test(ua)) {{ window.location.replace({_json.dumps(android)}); }}
+  {ios}
+  else {{ var o = document.getElementById("open"); if (o && !/iPhone|iPad|iPod/i.test(ua)) o.style.display = "none"; }}
+}})();
+</script>"""
+    open_btn = f'<a class="btn primary" id="open" href="{e(open_href, quote=True)}">Open in OffrO</a>' if state == "valid" else ""
+    return f"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OffrO</title>
+<meta name="robots" content="noindex">
+<meta property="og:title" content="{e(title, quote=True)}">
+<meta property="og:description" content="{e(text, quote=True)}">
+<meta property="og:url" content="{e(page_url, quote=True)}">
+<meta property="og:type" content="website">
+{_STYLE}</head>
+<body><div class="card"><div class="body">
+<h1>{e(title)}</h1>
+<p>{e(text)}</p>
+{open_btn}
+<a class="btn secondary" href="{e(_play_url(ref_for_links, ts), quote=True)}">Get it on Google Play</a>
+<a class="btn secondary" href="{e(APP_STORE_URL, quote=True)}">Download on the App Store</a>
+<div class="note">Your invitation applies to new OffrO customers who register and verify their mobile number.</div>
+</div></div>
+{auto}</body></html>"""
+
+
+def render_landing(ref: str = ""):
+    """The plain smart-link page (no referral): unchanged."""
+    e = _html.escape
+    intent = e(_android_intent_url(), quote=True)
     page_url = f"https://{LINK_HOST}{OPEN_PATH}"
     return f"""<!doctype html>
 <html lang="en"><head>
@@ -134,27 +224,18 @@ def render_landing(ref: str = ""):
 <meta property="og:description" content="Discover offers near you on OffrO">
 <meta property="og:url" content="{e(page_url, quote=True)}">
 <meta property="og:type" content="website">
-<style>
-body{{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#fdfbf6;color:#1a2e27}}
-.card{{max-width:420px;margin:32px auto;background:#fff;border-radius:22px;overflow:hidden;box-shadow:0 5px 16px rgba(0,0,0,.09)}}
-.body{{padding:28px 20px 24px;text-align:center}}
-h1{{font-size:26px;margin:0 0 6px}}
-p{{margin:0 0 16px;color:#5f6f68}}
-a.btn{{display:block;text-align:center;padding:13px;border-radius:12px;margin-top:10px;font-weight:700;text-decoration:none}}
-.primary{{background:#3e5f55;color:#fff}}
-.secondary{{border:1px solid #3e5f55;color:#3e5f55}}
-</style></head>
+{_STYLE}</head>
 <body><div class="card"><div class="body">
 <h1>OffrO</h1>
 <p>Discover offers near you</p>
 <a class="btn primary" id="open" href="{intent}">Open in OffrO</a>
-<a class="btn secondary" href="{e(_play_url(ref), quote=True)}">Get it on Google Play</a>
+<a class="btn secondary" href="{e(_play_url(), quote=True)}">Get it on Google Play</a>
 <a class="btn secondary" href="{e(APP_STORE_URL, quote=True)}">Download on the App Store</a>
 </div></div>
 <script>
 (function(){{
   var ua = navigator.userAgent || "";
-  if (/Android/i.test(ua)) {{ window.location.replace({_json.dumps(_android_intent_url(ref))}); }}
+  if (/Android/i.test(ua)) {{ window.location.replace({_json.dumps(_android_intent_url())}); }}
   else if (/iPhone|iPad|iPod/i.test(ua)) {{ window.location.replace({_json.dumps(APP_STORE_URL)}); }}
   else {{ var o = document.getElementById("open"); if (o) o.style.display = "none"; }}
 }})();
@@ -167,16 +248,33 @@ def _client_ip(request: Request) -> str:
     return fwd or (request.client.host if request.client else "")
 
 
-@router.get(OPEN_PATH, response_class=HTMLResponse, include_in_schema=False)
-def open_offro(request: Request, ref: str = ""):
+def _referral_page(request: Request, ref: str, join: bool):
+    """Shared by /open?ref= (production link) and /share-earn/join?ref= (staging-safe link)."""
+    import time
     code = clean_ref(ref)
     if not code:
-        # No referral code: exactly the page and caching it always had; no database access.
-        return HTMLResponse(content=render_landing(), headers={"Cache-Control": "public, max-age=300"})
-    # Share & Earn: count the open (admin metric, best effort), pass the code to Google Play, and never cache so every open is counted.
+        return HTMLResponse(content=render_referral("", "invalid", join=join), headers={"Cache-Control": "no-store"})
+    state = "invalid"
     try:
         from services import share_earn as _se
-        _se.record_open(code, _client_ip(request), request.headers.get("user-agent", ""))
+        r = _se.referrer_of_code(code)
+        if r:
+            state = "valid" if _se.get_config(r["country"] or "IN")["effective"] and _se.eligible_referrer(r["account"])[0] else "unavailable"
+            _se.record_open(code, _client_ip(request), request.headers.get("user-agent", ""))
     except Exception:
-        pass
-    return HTMLResponse(content=render_landing(code), headers={"Cache-Control": "no-store"})
+        state = "invalid"
+    return HTMLResponse(content=render_referral(code, state, int(time.time()), join=join), headers={"Cache-Control": "no-store"})
+
+
+@router.get(OPEN_PATH, response_class=HTMLResponse, include_in_schema=False)
+def open_offro(request: Request, ref: str = ""):
+    if not clean_ref(ref) and not str(ref or "").strip():
+        # No referral code: exactly the page and caching it always had; no database access.
+        return HTMLResponse(content=render_landing(), headers={"Cache-Control": "public, max-age=300"})
+    return _referral_page(request, ref, join=False)
+
+
+@router.get(JOIN_PATH, response_class=HTMLResponse, include_in_schema=False)
+def join_offro(request: Request, ref: str = ""):
+    """Share & Earn link for hosts where /open is deliberately closed (staging). Same behaviour, never an App Store auto-redirect."""
+    return _referral_page(request, ref, join=True)

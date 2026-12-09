@@ -28,6 +28,13 @@ PRODUCTION_LINK_BASE = "https://theoffro.com"
 MODULE = "Rewards"
 
 
+def referral_link(code: str) -> str:
+    """The shared URL. Production: https://theoffro.com/open?ref=CODE (verified App Link / Universal Link). Staging: the staging host's
+    /share-earn/join?ref=CODE, because the security middleware deliberately keeps /open closed on staging hosts."""
+    base = link_base()
+    return f"{base}/open?ref={code}" if base == PRODUCTION_LINK_BASE else f"{base}/share-earn/join?ref={code}"
+
+
 def link_base() -> str:
     """The host in the shared link. Production keeps the verified universal-link domain; the Staging service shares its own public
     domain so a staging test never sends anyone to a production page. Decided by the same fail-closed environment check the translation
@@ -50,9 +57,15 @@ def _fail(e: SE.ShareEarnError):
 @user_router.get("")
 def my_share_earn(user=Depends(get_current_user)):
     try:
-        return SE.customer_view(user, link_base())
+        return SE.customer_view(user, referral_link)
     except SE.ShareEarnError as e:
         _fail(e)
+
+
+@user_router.get("/activity")
+def my_activity(user=Depends(get_current_user)):
+    """The customer's OWN Share & Earn counts and reward credits (no recipient details; separate from QR scans and vouchers)."""
+    return SE.activity(user)
 
 
 @user_router.post("/share")
@@ -61,7 +74,7 @@ def my_share(data: dict, user=Depends(get_current_user)):
         res = SE.record_share(user, (data or {}).get("share_id"))
     except SE.ShareEarnError as e:
         _fail(e)
-    view = SE.customer_view(user, link_base())
+    view = SE.customer_view(user, referral_link)
     return {"recorded": res["recorded"], "shared": res["shared"], "registered": view.get("registered", 0),
             "limit_reached": view.get("limit_reached", False)}
 
