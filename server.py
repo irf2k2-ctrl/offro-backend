@@ -339,6 +339,13 @@ def startup():
         collaborations.ensure_indexes()
     except Exception as e:
         print(f"⚠️  collaboration indexes skipped: {e}")
+    # Pay by Reward Points: unique indexes the duplicate protection relies on (a points payment is refused until they exist)
+    try:
+        from routers import merchant_app as _ma_points
+        if not _ma_points.ensure_points_indexes_safe():
+            print("⚠️  Pay by Points indexes NOT created: points payments are refused until they exist (see logs)")
+    except Exception as e:
+        print(f"⚠️  Pay by Points indexes skipped ({type(e).__name__})")
     # Share & Earn collections (new; indexes only, nothing is written)
     try:
         from services import share_earn as _share_earn

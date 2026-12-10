@@ -2540,6 +2540,15 @@ def list_subscriptions(country: str = "", a=Depends(get_current_admin)):
             "total":          s.get("total", 0),
             "gst":            s.get("gst", 0),
             "status":         s.get("status"),
+            # Pay by Reward Points (Store subscriptions): shown in the existing list, no separate module
+            "payment_method": s.get("payment_method") or ("RAZORPAY" if s.get("razorpay_payment_id") else ""),
+            "points_redeemed": int(s.get("points_redeemed") or 0),
+            "redemption_status": ("Redeemed" if s.get("points_status") == "redeemed" else
+                                  "Reversed" if s.get("points_status") == "reversed" else
+                                  "Not deducted" if s.get("points_status") == "not_deducted" else
+                                  "In progress" if s.get("points_status") in ("reserved", "deducted") else ""),
+            "reversal_status": "Reversed" if s.get("points_status") == "reversed" else ("None" if s.get("points_status") else ""),
+            "subscription_ref": str(s.get("_id")),
             "from_date":      fd.strftime("%d %b %Y") if isinstance(fd, datetime) else str(fd or ""),
             "end_date":       ed.strftime("%d %b %Y") if isinstance(ed, datetime) else str(ed or ""),
             "created_at":     (s["created_at"] + __import__("datetime").timedelta(hours=5,minutes=30)).strftime("%d %b %Y, %I:%M %p") if s.get("created_at") else "",
@@ -4904,6 +4913,8 @@ def list_all_invoices(country: str = "", a=Depends(get_current_admin)):
             "end_date":        _fmt(ed),
             "created_at":      _fmtdt(inv.get("created_at")),
             "_status":         "paid",
+            "payment_method":  inv.get("payment_method", ""),
+            "points_redeemed": int(inv.get("points_redeemed") or 0),
             **_pcs.fields(inv, [inv.get("merchant_id"), inv.get("account_id")], [inv.get("merchant_phone")]),
         })
 

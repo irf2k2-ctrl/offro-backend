@@ -781,7 +781,8 @@ def _country_plans(ctx: dict) -> list:
         if not (p["configured"] and p["active"]):
             continue
         out.append({"id": p["id"], "label": p["label"], "price": p["price"], "gst_percent": ctx["tax_percent"],
-                    "gst_amount": p["tax_amount"], "total": p["total"], **_cc.labels(ctx)})
+                    "gst_amount": p["tax_amount"], "total": p["total"], "points_required": int(p.get("points_required") or 0),
+                    **_cc.labels(ctx)})
     if not out:
         raise HTTPException(409, {"code": "price_not_configured", "message": f"Store plans are not set up for {ctx['name']} yet."})
     return out
@@ -812,8 +813,17 @@ def get_plans(request: Request):
         price    = p["price"]
         gst_amt  = round(price * gst / 100, 2)
         total    = round(price + gst_amt, 2)
-        out.append({**p, "gst_percent": gst, "gst_amount": gst_amt, "total": total})
+        out.append({**p, "gst_percent": gst, "gst_amount": gst_amt, "total": total,
+                    "points_required": _plan_points(p.get("points_required"))})
     return out
+
+
+def _plan_points(v) -> int:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
 
 # ───────────── subscription / Razorpay ─────────────
 
@@ -1281,6 +1291,449 @@ def activate_free_subscription(data: dict, m=Depends(get_merchant)):
         "invoice_no":    invoice_no,
         "store_status":  "waiting_approval",
     }
+
+# ───────────── Pay by Reward Points (Store subscriptions only) ─────────────
+# Reuses the existing Rewards system: the balance is accounts.visit_points + pool_points (the same balance the Rewards screen and the
+# gift-voucher redemption use; pool points are spent first, exactly like a voucher) and every movement is written to the existing
+# `point_transactions` ledger that Recent Activity reads. Activation is the EXISTING zero-payment path (activate_free_subscription):
+# no Razorpay order, no recurring mandate, no gateway call and no invented payment id.
+#
+# Safety without multi-document transactions (they need a replica set):
+#   * ONE request per store at a time: a lock document whose _id is the store (the _id is always unique, no index needed) with a lease, so a
+#     crashed request cannot block the store for long. Different request ids for the same store can therefore never run together.
+#   * The deduction is ONE atomic compare-and-set on the account that also records points_spends.<subscription id> = {pool, visit}. That
+#     makes the deduction idempotent, tells a recovery exactly what to give back, and makes the reversal idempotent.
+#   * A subscription is only reported successful once the store is activated AND the invoice exists AND `points_activation_done` is set.
+#     Every step after the status change is repeatable, so an interrupted request is completed (never reversed once it is paid) by the
+#     retry with the same request id or by the recovery that runs at the start of the merchant's next points request.
+#   * Required unique indexes are created at startup; a request is refused (503, nothing deducted) if they do not exist.
+import logging as _logging
+import uuid as _uuid
+
+_plog = _logging.getLogger("offro.points")
+_POINTS_SOURCE = "STORE_SUBSCRIPTION"
+_POINTS_REVERSAL_SOURCE = "STORE_SUBSCRIPTION_REVERSAL"
+_POINTS_LEASE_SECONDS = 120
+_points_indexes_ok = False
+
+
+def _pts_err(status: int, code: str, message: str, **extra):
+    raise HTTPException(status, {"code": code, "message": message, **extra})
+
+
+def ensure_points_indexes():
+    """Create the unique indexes duplicate protection relies on. Raises when they cannot be created."""
+    global _points_indexes_ok
+    db.subscriptions.create_index([("points_request_key", 1)], unique=True, sparse=True, name="subscriptions_points_request_key")
+    db.point_transactions.create_index([("points_tx_key", 1)], unique=True, sparse=True, name="point_tx_points_key")
+    _points_indexes_ok = True
+
+
+def ensure_points_indexes_safe() -> bool:
+    try:
+        ensure_points_indexes()
+        return True
+    except Exception as e:
+        _plog.error("points-subscribe indexes NOT created (%s); points payments stay refused until they exist", type(e).__name__)
+        return False
+
+
+def _require_points_indexes():
+    """Fail closed: without the unique indexes no points are touched. Creation is attempted only until it has succeeded once."""
+    if _points_indexes_ok:
+        return
+    if not ensure_points_indexes_safe():
+        _pts_err(503, "points_unavailable", "Paying with reward points is temporarily unavailable. No points were used.")
+
+
+def _is_dup(e: Exception) -> bool:
+    return "duplicate" in str(e).lower() or "E11000" in str(e)
+
+
+def _points_try_lock(store_id: str, request_id: str):
+    """-> lock token, or None when another request holds this store's lock (and its lease has not expired)."""
+    now = datetime.utcnow()
+    token = _uuid.uuid4().hex
+    doc = {"token": token, "request_id": request_id, "acquired_at": now, "lease_until": now + timedelta(seconds=_POINTS_LEASE_SECONDS)}
+    key = f"points:{store_id}"
+    try:
+        db.points_locks.insert_one({"_id": key, **doc})
+        return token
+    except Exception as e:
+        if not _is_dup(e):
+            raise
+    r = db.points_locks.update_one({"_id": key, "lease_until": {"$lt": now}}, {"$set": doc})    # take over an expired (crashed) holder
+    return token if r.modified_count == 1 else None
+
+
+def _points_unlock(store_id: str, token):
+    if not token:
+        return
+    try:
+        db.points_locks.delete_one({"_id": f"points:{store_id}", "token": token})
+    except Exception:
+        _plog.warning("could not release the points lock for store %s (it expires on its own)", store_id)
+
+
+def _points_balance(acct_id) -> tuple:
+    a = db.accounts.find_one({"_id": acct_id}) or {}
+    return a, int(a.get("visit_points") or 0), int(a.get("pool_points") or 0)
+
+
+def _points_has_spend(acct_id, sid: str) -> bool:
+    return bool(((db.accounts.find_one({"_id": acct_id}) or {}).get("points_spends") or {}).get(sid))
+
+
+def _points_spend(acct_id, sid: str, required: int):
+    """One atomic deduction. -> ('done'|'already', pool, visit) or ('insufficient'|'busy', 0, 0)."""
+    key = f"points_spends.{sid}"
+    for _ in range(6):
+        a = db.accounts.find_one({"_id": acct_id}) or {}
+        prior = (a.get("points_spends") or {}).get(sid)
+        if prior:
+            return "already", int(prior.get("pool", 0)), int(prior.get("visit", 0))
+        raw_v, raw_p = a.get("visit_points"), a.get("pool_points")
+        v, p = int(raw_v or 0), int(raw_p or 0)
+        if v + p < required:
+            return "insufficient", 0, 0
+        take_pool = min(p, required)
+        take_visit = required - take_pool
+        flt = {"_id": acct_id, key: {"$exists": False},
+               "visit_points": raw_v if raw_v is not None else {"$exists": False},
+               "pool_points": raw_p if raw_p is not None else {"$exists": False}}
+        inc = {}
+        if take_visit: inc["visit_points"] = -take_visit
+        if take_pool: inc["pool_points"] = -take_pool
+        upd = {"$set": {key: {"pool": take_pool, "visit": take_visit, "at": datetime.utcnow()}}}
+        if inc: upd["$inc"] = inc
+        if db.accounts.update_one(flt, upd).modified_count == 1:
+            return "done", take_pool, take_visit
+    return "busy", 0, 0
+
+
+def _points_restore(acct_id, sid: str) -> bool:
+    """Give back exactly what this subscription took, once (the spend record is removed in the same write)."""
+    key = f"points_spends.{sid}"
+    a = db.accounts.find_one({"_id": acct_id}) or {}
+    rec = (a.get("points_spends") or {}).get(sid)
+    if not rec:
+        return False
+    inc = {}
+    if int(rec.get("visit", 0)): inc["visit_points"] = int(rec["visit"])
+    if int(rec.get("pool", 0)): inc["pool_points"] = int(rec["pool"])
+    upd = {"$unset": {key: ""}}
+    if inc: upd["$inc"] = inc
+    return db.accounts.update_one({"_id": acct_id, key: {"$exists": True}}, upd).modified_count == 1
+
+
+def _points_ledger(acct_id, sub: dict, *, kind: str, now: datetime):
+    """The Recent Activity / Rewards ledger entry (one per subscription and kind: a retry never duplicates it)."""
+    sid = str(sub["_id"])
+    pts = int(sub.get("points_redeemed") or 0)
+    label = f"{sub.get('plan_label') or sub.get('plan')} Store Subscription"
+    base = {"user_id": str(acct_id), "points": pts, "subscription_id": sid, "store_id": sub.get("store_id"),
+            "store_name": sub.get("store_name", ""), "merchant_id": sub.get("merchant_id"), "plan": sub.get("plan"),
+            "created_at": now, "date": now.strftime("%Y-%m-%d")}
+    if kind == "redeem":
+        doc = {**base, "type": "debit", "entry_type": "REDEEMED", "title": "Store Subscription", "description": label, "note": label,
+               "source": _POINTS_SOURCE, "status": "REDEEMED", "points_tx_key": f"redeem:{sid}"}
+    else:
+        doc = {**base, "type": "credit", "entry_type": "REVERSAL", "title": "Store Subscription Reversal",
+               "description": f"{label} (reversed)", "note": f"{label} (reversed)", "source": _POINTS_REVERSAL_SOURCE,
+               "status": "REVERSAL", "points_tx_key": f"reversal:{sid}"}
+    db.point_transactions.update_one({"points_tx_key": doc["points_tx_key"]}, {"$setOnInsert": doc}, upsert=True)
+    if kind == "reversal":
+        db.point_transactions.update_one({"points_tx_key": f"redeem:{sid}"}, {"$set": {"status": "REVERSED", "reversed_at": now}})
+
+
+def _points_reverse(acct_id, sub: dict, reason: str) -> bool:
+    """Activation never happened: return the points (exactly once), log the reversal, close the subscription as failed.
+    Idempotent and resumable (status `reversing` marks an interrupted reversal). Returns True only when the outcome is certain;
+    a subscription that is already paid is never reversed here (it is completed instead)."""
+    sid = str(sub["_id"])
+    cur = db.subscriptions.find_one({"_id": sub["_id"]}) or {}
+    if cur.get("status") == "paid":
+        return False
+    if cur.get("points_status") != "reversed":
+        db.subscriptions.update_one({"_id": sub["_id"], "status": {"$ne": "paid"}}, {"$set": {"points_status": "reversing"}})
+    restored = _points_restore(acct_id, sid)
+    had_redeem_row = db.point_transactions.find_one({"points_tx_key": f"redeem:{sid}"}) is not None
+    interrupted = cur.get("points_status") in ("reversing", "reversed")
+    now = datetime.utcnow()
+    if restored or had_redeem_row or interrupted:
+        merged = {**cur, **sub}
+        if not had_redeem_row:
+            _points_ledger(acct_id, merged, kind="redeem", now=now)     # the spend happened but its ledger row was never written
+        _points_ledger(acct_id, merged, kind="reversal", now=now)
+    db.subscriptions.update_one({"_id": sub["_id"], "status": {"$ne": "paid"}}, {"$set": {
+        "status": "failed", "payment_status": "FAILED", "points_status": "reversed" if (restored or had_redeem_row or interrupted) else "not_deducted",
+        "points_failure": str(reason)[:200], "points_reversed_at": now}})
+    return True
+
+
+def _points_result(sub: dict, store: dict, *, already: bool = False) -> dict:
+    out = {
+        "ok": True, "pay_mode": "reward_points", "payment_method": "REWARD_POINTS", "subscription_id": str(sub["_id"]),
+        "invoice_no": sub.get("invoice_no", ""), "points_redeemed": int(sub.get("points_redeemed") or 0), "amount": 0,
+        "amount_display": 0, "gateway_amount": 0, "plan_label": sub.get("plan_label"), "store_name": store.get("store_name"),
+        "from_date": sub["from_date"].strftime("%Y-%m-%d"), "end_date": sub["end_date"].strftime("%Y-%m-%d"),
+        "store_status": "waiting_approval", "message": "Store subscription activated using reward points.",
+    }
+    if already:
+        out["already_processed"] = True
+    return out
+
+
+def _points_complete(m: dict, sub_id) -> dict:
+    """Make a PAID points subscription fully activated: store fields, invoice, payment record. Every step is repeatable, nothing is
+    done twice, and `points_activation_done` is set only after all of them are verified. Raises if a step fails."""
+    sub = db.subscriptions.find_one({"_id": sub_id}) or {}
+    if sub.get("points_activation_done"):
+        return sub
+    if sub.get("status") != "paid":
+        raise RuntimeError("subscription is not paid")
+    sid = str(sub["_id"])
+    mid = sub["merchant_id"]
+    store_oid = ObjectId(sub["store_id"])
+    st = db.stores.find_one({"_id": store_oid, "merchant_id": mid})
+    if not st:
+        raise RuntimeError("store not found")
+    if not (st.get("subscription_plan") == sub["plan"] and st.get("subscription_start") == sub["from_date"]
+            and st.get("subscription_end") == sub["end_date"]):
+        db.stores.update_one({"_id": store_oid, "merchant_id": mid}, {"$set": {
+            "status": "waiting_approval", "subscription_plan": sub["plan"],
+            "subscription_start": sub["from_date"], "subscription_end": sub["end_date"]}})
+    paid_at = sub.get("paid_at") or datetime.utcnow()
+    inv_no = sub.get("invoice_no") or f"LS-FREE-{paid_at.strftime('%Y%m%d')}-{sid[-6:].upper()}"
+    pts = int(sub.get("points_redeemed") or 0)
+    inv_doc = {
+        "invoice_no": inv_no, "merchant_id": mid, "merchant_name": m.get("name"), "merchant_phone": m.get("phone"),
+        "store_id": str(sub["store_id"]), "store_name": st.get("store_name", ""), "plan": sub["plan"],
+        "base_price": sub.get("price", 0), "original_amount": sub.get("original_amount", sub.get("price", 0)),
+        "discount_code": "", "discount_type": None, "discount_scope": None, "discount_value": 0, "discount_amount": 0,
+        "final_amount": 0, "gst": 0, "total": 0, "from_date": sub["from_date"], "end_date": sub["end_date"],
+        "created_at": paid_at, **_cc.stamp(sub)}
+    db.invoices.update_one({"invoice_no": inv_no}, {"$setOnInsert": inv_doc}, upsert=True)
+    db.invoices.update_one({"invoice_no": inv_no}, {"$set": {"payment_method": "REWARD_POINTS", "gateway_amount": 0, "points_redeemed": pts}})
+    if not db.invoices.find_one({"invoice_no": inv_no}):
+        raise RuntimeError("invoice missing")
+    db.subscriptions.update_one({"_id": sub["_id"]}, {"$set": {
+        "invoice_no": inv_no, "pay_mode": "reward_points", "payment_method": "REWARD_POINTS", "gateway_amount": 0,
+        "payment_status": "SUCCESS", "points_status": "redeemed", "points_redeemed_at": datetime.utcnow(), "points_activation_done": True}})
+    _log_tx(mid, "subscription", f"Store subscription paid with {pts} reward points — {sub['plan']}", amount=0,
+            meta={"store_id": str(sub["store_id"]), "plan": sub["plan"], "points": pts, "payment_method": "REWARD_POINTS"})
+    return db.subscriptions.find_one({"_id": sub["_id"]})
+
+
+def _points_finish(m: dict, acct_id, sub: dict, store: dict) -> dict:
+    """The deduction is recorded: activate through the existing zero-payment path, then make sure every step really happened.
+    Pending + activation failed -> the points are returned (409, certain). Paid but incomplete -> completed, never reversed.
+    Anything uncertain is a 500 that keeps the points held; the same request id (or recovery) finishes it."""
+    cur = db.subscriptions.find_one({"_id": sub["_id"]}) or {}
+    if cur.get("status") == "failed":
+        _pts_err(409, "points_failed", "This request did not complete and no points were used. Please try again.")
+    if cur.get("status") == "pending":
+        err = None
+        try:
+            activate_free_subscription({"store_id": str(cur["store_id"]), "subscription_id": str(cur["_id"])}, m)
+        except Exception as e:                                              # includes HTTPException from the activation path
+            err = e
+            _plog.warning("points activation raised for %s: %r", cur["_id"], e)
+        cur = db.subscriptions.find_one({"_id": sub["_id"]}) or {}
+        if cur.get("status") != "paid":
+            try:
+                certain = _points_reverse(acct_id, cur, repr(err))
+            except Exception:
+                _plog.exception("points reversal failed for %s", cur.get("_id"))
+                certain = False
+            if certain:
+                _pts_err(409, "points_activation_failed", "We could not activate your subscription, so no points were used. Please try again.")
+            _pts_err(500, "points_processing_error", "Your payment is still being processed. Please try again to confirm; points are never taken twice.")
+    try:
+        done = _points_complete(m, sub["_id"])
+    except Exception:
+        _plog.exception("points activation could not be completed for %s", sub.get("_id"))
+        _pts_err(500, "points_processing_error", "Your payment is still being processed. Please try again to confirm; points are never taken twice.")
+    return _points_result(done, store)
+
+
+def _points_recover(m: dict, acct_id, sub: dict) -> str:
+    """Finish or undo ONE stranded points subscription (caller holds its store's lock). Never deducts new points."""
+    store = db.stores.find_one({"_id": ObjectId(sub["store_id"])}) or {}
+    st, ps = sub.get("status"), sub.get("points_status")
+    if st == "paid":
+        if sub.get("points_activation_done"):
+            return "nothing"
+        _points_complete(m, sub["_id"])
+        return "completed"
+    if st != "pending":
+        return "nothing"
+    if ps == "reversing" or not _points_has_spend(acct_id, str(sub["_id"])):
+        _points_reverse(acct_id, sub, "recovery")
+        return "reversed"
+    try:
+        _points_finish(m, acct_id, sub, store)
+        return "completed"
+    except HTTPException:
+        cur = db.subscriptions.find_one({"_id": sub["_id"]}) or {}
+        return "completed" if cur.get("status") == "paid" else "reversed" if cur.get("status") == "failed" else "error"
+
+
+def _points_stranded(mid, store_id=None) -> list:
+    q = {"merchant_id": mid, "pay_mode": "reward_points",
+         "$or": [{"status": "pending"}, {"status": "paid", "points_activation_done": {"$ne": True}}]}
+    if store_id:
+        q["store_id"] = store_id
+    return list(db.subscriptions.find(q).limit(10))
+
+
+def _points_recover_merchant(m: dict, acct_id, held_store_id: str, skip_id=None) -> list:
+    """Recovery that runs at the start of a points request: this store's stranded subscriptions under the lock already held, and the
+    merchant's other stores' under their own lock (skipped when that store is busy). A failure here never blocks the request."""
+    outcomes = []
+    for sub in _points_stranded(_mid(m)):
+        if skip_id is not None and sub["_id"] == skip_id:
+            continue
+        sstore = str(sub["store_id"])
+        token = None
+        try:
+            if sstore != held_store_id:
+                token = _points_try_lock(sstore, "recovery")
+                if not token:
+                    continue
+            res = _points_recover(m, acct_id, sub)
+            if sstore == held_store_id:
+                outcomes.append(res)
+        except Exception:
+            _plog.exception("points recovery failed for %s", sub.get("_id"))
+        finally:
+            if token:
+                _points_unlock(sstore, token)
+    return outcomes
+
+
+def _points_process(data: dict, m: dict, store: dict, acct_id, store_id: str, plan: str, from_date: datetime, request_id: str, mid) -> dict:
+    key = f"{mid}:{request_id}"
+    prior = db.subscriptions.find_one({"points_request_key": key})
+    if prior:
+        if str(prior.get("store_id")) != store_id or prior.get("plan") != plan:
+            _pts_err(409, "request_id_reused", "This request id was already used for a different payment.")
+        if prior.get("status") == "paid" and prior.get("points_activation_done"):
+            return _points_result(prior, store, already=True)                  # lost response: the same result, no second deduction
+        if prior.get("status") == "failed":
+            _pts_err(409, "points_failed", "This request did not complete and no points were used. Please try again.")
+        if prior.get("status") == "pending":
+            if prior.get("points_status") == "reversing":
+                _points_reverse(acct_id, prior, "retry")
+                _pts_err(409, "points_activation_failed", "We could not activate your subscription, so no points were used. Please try again.")
+            outcome, _pool, _visit = _points_spend(acct_id, str(prior["_id"]), int(prior.get("points_redeemed") or 0))   # idempotent resume
+            if outcome in ("insufficient", "busy"):
+                _points_reverse(acct_id, prior, outcome)
+                _pts_err(409, "points_changed", "Your available reward points have changed. Please refresh and try again.")
+            _points_ledger(acct_id, prior, kind="redeem", now=datetime.utcnow())
+            db.subscriptions.update_one({"_id": prior["_id"], "status": "pending"}, {"$set": {"points_status": "deducted"}})
+        return _points_finish(m, acct_id, prior, store)
+
+    # an earlier, interrupted points payment of this merchant: finish or undo it first
+    if "completed" in _points_recover_merchant(m, acct_id, store_id):
+        _pts_err(409, "points_recovered", "Your previous reward points payment has now been completed for this store.")
+
+    ctx = _cc.resolve(m)
+    if ctx:
+        plans_map = {p["id"]: p for p in ctx["prices"]["store_plans"] if p["configured"] and p["active"]}
+        gst = ctx["tax_percent"]
+    else:
+        doc = db.pricing.find_one({}) or {}
+        gst = doc.get("gst_percent", 18)
+        plans_map = {p["id"]: p for p in doc.get("plans", [
+            {"id": "1month", "label": "1 Month", "price": 499}, {"id": "3months", "label": "3 Months", "price": 1299},
+            {"id": "6months", "label": "6 Months", "price": 2299}, {"id": "12months", "label": "12 Months", "price": 3999}])}
+    if plan not in plans_map:
+        raise HTTPException(400, "Invalid plan")
+    required = _plan_points(plans_map[plan].get("points_required"))
+    if required <= 0:
+        _pts_err(409, "points_not_available", "This plan cannot be paid with reward points.")
+
+    _a, v, p = _points_balance(acct_id)
+    available = v + p
+    for k, now_val in (("expected_required", required), ("expected_available", available)):
+        if data.get(k) is not None:
+            try:
+                if int(data[k]) != now_val:
+                    _pts_err(409, "points_changed", "Your available reward points have changed. Please refresh and try again.",
+                             required_points=required, available_points=available)
+            except (TypeError, ValueError):
+                _pts_err(400, "invalid_expected_points", "Invalid points values.")
+    if available < required:
+        _pts_err(409, "insufficient_points", f"You need {required - available} more points to subscribe using rewards.",
+                 required_points=required, available_points=available, shortfall=required - available)
+
+    now = datetime.utcnow()
+    end_date = from_date + timedelta(days=plan_days(plan))
+    sub_doc = {
+        "store_id": store_id, "merchant_id": mid, "plan": plan, "plan_label": plans_map[plan].get("label"),
+        "store_name": store.get("store_name", ""), "from_date": from_date, "end_date": end_date,
+        "price": 0, "gst": 0, "gst_percent": gst, "total": 0, "status": "pending", "pay_mode": "reward_points",
+        "payment_method": "REWARD_POINTS", "gateway_amount": 0, "payment_status": "PENDING",
+        "discount_code": None, "discount_type": None, "discount_scope": None, "discount_value": 0, "discount_amount": 0,
+        "original_amount": 0, "final_amount": 0, "points_redeemed": required, "points_status": "reserved",
+        "points_request_id": request_id, "points_request_key": key, "created_at": now, **_cc.labels(ctx),
+    }
+    try:
+        ins = db.subscriptions.insert_one(sub_doc)
+    except Exception as e:
+        if _is_dup(e):
+            _pts_err(409, "points_in_progress", "Your reward points payment is already being processed.")
+        raise
+    sub_doc["_id"] = ins.inserted_id
+    outcome, pool, visit = _points_spend(acct_id, str(ins.inserted_id), required)
+    if outcome != "done":
+        db.subscriptions.update_one({"_id": ins.inserted_id}, {"$set": {"status": "failed", "payment_status": "FAILED",
+                                                                      "points_status": "not_deducted"}})
+        _pts_err(409, "points_changed", "Your available reward points have changed. Please refresh and try again.")
+    db.subscriptions.update_one({"_id": ins.inserted_id}, {"$set": {"points_status": "deducted", "points_from_pool": pool,
+                                                                  "points_from_visit": visit}})
+    sub_doc.update({"points_status": "deducted"})
+    _points_ledger(acct_id, sub_doc, kind="redeem", now=now)
+    return _points_finish(m, acct_id, sub_doc, store)
+
+
+@router.post("/subscribe/points")
+def subscribe_with_points(data: dict, m=Depends(get_merchant)):
+    """Pay for a STORE subscription with Reward Points (no cash, no discount code, no recurring mandate)."""
+    store_id = str(data.get("store_id") or "").strip()
+    plan = str(data.get("plan") or "").strip()
+    from_date_str = str(data.get("from_date") or "").strip()
+    request_id = str(data.get("request_id") or "").strip()
+    if not store_id or not plan or not from_date_str:
+        raise HTTPException(400, "store_id, plan, from_date required")
+    if not (8 <= len(request_id) <= 64) or not re.fullmatch(r"[A-Za-z0-9_\-]+", request_id):
+        _pts_err(400, "request_id_required", "A request id (8-64 letters, digits, - or _) is required.")
+    if data.get("discount_code"):
+        _pts_err(400, "points_no_discount", "A discount code cannot be used together with Reward Points.")
+    if data.get("mandate") or data.get("recurring"):
+        _pts_err(400, "points_no_recurring", "A recurring payment cannot be used together with Reward Points.")
+    try:
+        store_oid = ObjectId(store_id)
+        from_date = datetime.strptime(from_date_str, "%Y-%m-%d")
+    except Exception:
+        raise HTTPException(400, "Invalid store or start date")
+    mid = _mid(m)
+    store = db.stores.find_one({"_id": store_oid, "merchant_id": mid})
+    if not store:
+        raise HTTPException(404, "Store not found")
+    acct_id = m.get("_id")
+    if not db.accounts.find_one({"_id": acct_id}):
+        _pts_err(409, "no_rewards_account", "Reward Points are not available for this account.")
+    _require_points_indexes()
+    token = _points_try_lock(store_id, request_id)
+    if not token:
+        _pts_err(409, "points_in_progress", "Your reward points payment for this store is already being processed.")
+    try:
+        return _points_process(data, m, store, acct_id, store_id, plan, from_date, request_id, mid)
+    finally:
+        _points_unlock(store_id, token)
+
 
 # ───────────── invoices ─────────────
 

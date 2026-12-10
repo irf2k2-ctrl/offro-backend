@@ -42,7 +42,7 @@ def country_pricing(code: str):
     r = P.read_prices(iso)
     tax = r["tax"]
     money = ("price", "tax_amount", "total")
-    plans = [{"id": p["id"], "label": p["label"], **_row(p, money)} for p in r["store_plans"]]
+    plans = [{"id": p["id"], "label": p["label"], **_row(p, money + ("points_required",))} for p in r["store_plans"]]
     prod = _row(r["product"], money + ("free_product_limit", "product_max_validity_days"))
     inf = _row(r["influencer"], money)
     if iso == P.INDIA:

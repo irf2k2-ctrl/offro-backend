@@ -1551,6 +1551,13 @@ def wallet_transaction_history(user=Depends(get_current_user)):
             "type":   t.get("type", "credit"),
             "points": t.get("points", 0),
             "note":   t.get("note", ""),
+            # additive (Pay by Points): entry details for Recent Activity; older clients ignore them
+            "title":  t.get("title", ""),
+            "description": t.get("description", ""),
+            "source": t.get("source", ""),
+            "status": t.get("status", ""),
+            "subscription_id": t.get("subscription_id", ""),
+            "date_iso": t["created_at"].isoformat() if hasattr(t.get("created_at"), "isoformat") else "",
             "date": (
                 (lambda dt: dt.strftime("%d %b %Y %H:%M")
                  if hasattr(dt, "strftime") else str(dt)[:16].replace("T", " ")
