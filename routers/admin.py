@@ -307,6 +307,20 @@ def _int0(v) -> int:
         return 0
 
 
+def _acct_balance(acct: dict) -> tuple:
+    """(visit, pool) = the REAL Rewards balance: `visit_points` / `pool_points`, the fields the app, vouchers, Share & Earn and Pay by Points
+    all read and write. The old `visit_pts` / `pool_pts` names are only a fallback for a document that has no real field at all
+    (`visit_pts` is a lifetime QR counter that never goes down, so preferring it showed a stale balance after any deduction)."""
+    def n(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+    visit = acct["visit_points"] if "visit_points" in acct else acct.get("visit_pts")
+    pool = acct["pool_points"] if "pool_points" in acct else acct.get("pool_pts")
+    return n(visit), n(pool)
+
+
 def _guard_account(a, acct):
     """404 when a country-restricted user asks for an account of another country (or one whose country cannot be told), or a city-
     restricted user for an account outside their assigned cities."""
@@ -942,14 +956,7 @@ def list_accounts(
             acct_id = str(acct["_id"])
             mid     = str(acct.get("merchant_id") or "")
 
-            visit_pts = acct.get("visit_pts") or acct.get("visit_points") or 0
-            pool_pts  = acct.get("pool_pts") or 0
-            try:
-                visit_pts = int(visit_pts)
-                pool_pts  = int(pool_pts)
-            except Exception:
-                visit_pts = 0
-                pool_pts  = 0
+            visit_pts, pool_pts = _acct_balance(acct)
             total_pts = visit_pts + pool_pts
 
             is_merchant = "merchant" in roles
@@ -1216,8 +1223,7 @@ def get_account_detail(account_id: str, a=Depends(get_current_admin)):
                 "created_at":  str(inv.get("created_at",""))[:10],
             })
 
-    visit_pts = (acct.get("visit_pts") or acct.get("visit_points") or 0)
-    pool_pts  = (acct.get("pool_pts") or 0)
+    visit_pts, pool_pts = _acct_balance(acct)
 
     # Build stores list with status + product counts for View modal
     stores_list = []
@@ -1264,6 +1270,96 @@ def get_account_detail(account_id: str, a=Depends(get_current_admin)):
         "invoices":      invoices,
         "stores":        stores_list,
     }
+
+
+_PTS_SUB, _PTS_SUB_REV, _PTS_SHARE = "STORE_SUBSCRIPTION", "STORE_SUBSCRIPTION_REVERSAL", "SHARE_AND_EARN"
+
+
+def _iso(v) -> str:
+    return v.strftime("%Y-%m-%dT%H:%M:%S") if isinstance(v, datetime) else (str(v) if v else "")
+
+
+def _tx_ts(t: dict) -> str:
+    return _iso(t.get("created_at")) or str(t.get("date") or "")
+
+
+def _account_for_points(account_id: str, a):
+    acct = None
+    try:
+        acct = db.accounts.find_one({"_id": ObjectId(account_id)})
+    except Exception:
+        pass
+    if not acct:
+        raise HTTPException(404, "Account not found")
+    _guard_account(a, acct)
+    return acct
+
+
+def _store_purchase_rows(acct: dict) -> list:
+    """Store Subscription payments made with Reward Points, from the existing `point_transactions` ledger (source STORE_SUBSCRIPTION),
+    one row per subscription. Status: Success / Reversed (points returned) / Failed (the attempt closed without taking points)."""
+    uid = str(acct["_id"])
+    rows, seen = [], set()
+    for t in db.point_transactions.find({"user_id": uid, "source": _PTS_SUB}).sort("created_at", -1):
+        sid = str(t.get("subscription_id") or "")
+        if sid in seen:
+            continue
+        seen.add(sid)
+        rev = db.point_transactions.find_one({"user_id": uid, "source": _PTS_SUB_REV, "subscription_id": sid})
+        reversed_ = t.get("status") == "REVERSED" or rev is not None
+        rows.append({"subscription_id": sid, "store_name": t.get("store_name", ""), "plan": t.get("plan", ""),
+                     "description": t.get("description", ""), "points": int(t.get("points") or 0), "date": _tx_ts(t),
+                     "status": "Reversed" if reversed_ else "Success",
+                     "reversed_at": _iso((rev or {}).get("created_at")) if reversed_ else ""})
+    mids = [m for m in {str(acct["_id"]), str(acct.get("merchant_id") or "")} if m]
+    for s in db.subscriptions.find({"merchant_id": {"$in": mids}, "payment_method": "REWARD_POINTS", "status": "failed"}):
+        sid = str(s["_id"])
+        if sid in seen:
+            continue
+        seen.add(sid)
+        rows.append({"subscription_id": sid, "store_name": s.get("store_name", ""), "plan": s.get("plan", ""),
+                     "description": f"{s.get('plan_label') or s.get('plan') or ''} Store Subscription", "points": int(s.get("points_redeemed") or 0),
+                     "date": _iso(s.get("created_at")), "status": "Failed" if s.get("points_status") == "not_deducted" else "Reversed",
+                     "reversed_at": ""})
+    rows.sort(key=lambda r: r["date"], reverse=True)
+    return rows
+
+
+def _share_earn_rows(acct: dict) -> list:
+    """Points earned through Share & Earn (ledger rows with source SHARE_AND_EARN) plus the referrer's referrals that have not paid out
+    yet (pending / rejected), so the admin can see why. Read-only: attribution and the 30-day window are not touched."""
+    uid = str(acct["_id"])
+    rows, credited = [], set()
+    for t in db.point_transactions.find({"user_id": uid, "source": _PTS_SHARE}).sort("created_at", -1):
+        rid = str(t.get("referral_id") or "")
+        credited.add(rid)
+        ref = None
+        try:
+            ref = db.referrals.find_one({"_id": ObjectId(rid)}) if rid else None
+        except Exception:
+            ref = None
+        ref = ref or {}
+        rows.append({"referral_id": rid, "points": int(t.get("points") or 0), "customer": ref.get("recipient_phone_masked", ""),
+                     "country": ref.get("recipient_country", ""), "date": _tx_ts(t), "status": "Credited"})
+    for r in db.referrals.find({"referrer_id": uid, "status": {"$ne": "credited"}}).sort("created_at", -1).limit(100):
+        if str(r["_id"]) in credited:
+            continue
+        rows.append({"referral_id": str(r["_id"]), "points": int(r.get("points") or 0), "customer": r.get("recipient_phone_masked", ""),
+                     "country": r.get("recipient_country", ""), "date": _iso(r.get("created_at")),
+                     "status": str(r.get("status") or "pending").capitalize()})
+    rows.sort(key=lambda r: r["date"], reverse=True)
+    return rows
+
+
+@router.get("/accounts/{account_id}/points")
+def get_account_points(account_id: str, a=Depends(get_current_admin)):
+    """Account View > Points: overview, Store Purchases and Share & Earn, all read from the existing balance fields and ledger.
+    QR scans are returned as a separate activity statistic (never as a points transaction)."""
+    acct = _account_for_points(account_id, a)
+    visit, pool = _acct_balance(acct)
+    return {"overview": {"total_points": visit + pool, "visit_points": visit, "pool_points": pool,
+                         "qr_scans": _scan_counts([acct]).get(str(acct["_id"]), 0)},
+            "store_purchases": _store_purchase_rows(acct), "share_earn": _share_earn_rows(acct)}
 
 
 @router.patch("/accounts/{account_id}/status")
@@ -2414,44 +2510,116 @@ def user_history(id: str, a=Depends(get_current_admin)):
     _guard_account(a, u)
     cols = db.list_collection_names()
     history = []
+
+    def add(kind, desc, pts, when, ts=None):
+        history.append({"type": kind, "description": desc, "points": pts, "date": when, "_ts": ts or ""})
+
+    def fmt(dt):
+        return dt.strftime("%d %b %Y %H:%M") if isinstance(dt, datetime) else ""
+
     if "redemptions" in cols:
         for r in db.redemptions.find({"user_id": id}).sort("created_at",-1):
-            history.append({"type":"credit","description":f"QR Scan — {r.get('store_name','')}",
-                "points":r.get("points",0),"date":r["created_at"].strftime("%d %b %Y %H:%M") if r.get("created_at") else ""})
+            add("credit", f"QR Scan — {r.get('store_name','')}", r.get("points",0), fmt(r.get("created_at")), _iso(r.get("created_at")))
     if "withdraw_requests" in cols:
         for w in db.withdraw_requests.find({"user_id": id}).sort("_id",-1):
-            ts = w["_id"].generation_time.strftime("%d %b %Y %H:%M") if hasattr(w["_id"],"generation_time") else ""
-            history.append({"type":"debit","description":f"Withdrawal — {w.get('status','')}","points":w.get("amount",0),"date":ts})
+            gt = w["_id"].generation_time if hasattr(w["_id"],"generation_time") else None
+            add("debit", f"Withdrawal — {w.get('status','')}", w.get("amount",0), fmt(gt), _iso(gt.replace(tzinfo=None)) if gt else "")
     if "point_adjustments" in cols:
         for adj in db.point_adjustments.find({"user_id": id}).sort("_id",-1):
-            ts = adj["_id"].generation_time.strftime("%d %b %Y %H:%M") if hasattr(adj["_id"],"generation_time") else ""
-            history.append({"type":adj.get("type","credit"),"description":f"Admin — {adj.get('note','')}","points":adj.get("points",0),"date":ts})
-    history.sort(key=lambda x: x["date"], reverse=True)
+            gt = adj.get("created_at") or (adj["_id"].generation_time if hasattr(adj["_id"],"generation_time") else None)
+            if gt is not None and getattr(gt, "tzinfo", None): gt = gt.replace(tzinfo=None)
+            add(adj.get("type","credit"), f"Admin — {adj.get('note','')}", adj.get("points",0), fmt(gt), _iso(gt))
+    # The existing points ledger, for the entries nothing above shows: Store Subscription payments and their reversals (Pay by Points)
+    # and Share & Earn credits. Vouchers and admin adjustments are NOT repeated from the ledger (they already appear above).
+    for t in db.point_transactions.find({"user_id": id, "source": {"$in": [_PTS_SUB, _PTS_SUB_REV, _PTS_SHARE]}}).sort("created_at", -1):
+        src = t.get("source")
+        if src == _PTS_SUB:
+            tag = " (Reversed)" if t.get("status") == "REVERSED" else ""
+            add("debit", f"Store Subscription — {t.get('store_name','')} {t.get('description','')}{tag}".replace("  ", " ").strip(), t.get("points",0), fmt(t.get("created_at")), _tx_ts(t))
+        elif src == _PTS_SUB_REV:
+            add("credit", f"Store Subscription Reversal — {t.get('store_name','')} {t.get('description','')}".replace("  ", " ").strip(), t.get("points",0), fmt(t.get("created_at")), _tx_ts(t))
+        else:
+            add("credit", "Share & Earn referral reward", t.get("points",0), fmt(t.get("created_at")), _tx_ts(t))
+    history.sort(key=lambda x: x["_ts"], reverse=True)          # a real timestamp, not the display text ("09 Dec" would sort before "10 Nov")
+    for h in history:
+        h.pop("_ts", None)
+    visit, pool = _acct_balance(u)
     return {"user":{"name":u.get("name"),"phone":u.get("phone"),
-        "visit_points":u.get("visit_points",0),"pool_points":u.get("pool_points",0),
-        "total_points":u.get("visit_points",0)+u.get("pool_points",0)},"history":history}
+        "visit_points":visit,"pool_points":pool,"total_points":visit+pool},"history":history}
 
 @router.post("/users/{id}/adjust-points")
 def adjust_points(id: str, data: dict, a=Depends(get_current_admin)):
+    """Add (credit -> pool points, as before) or Debit (pool points first, then visit points, as vouchers do) points.
+    The debit is ONE atomic compare-and-set (no stale read), it is recorded once in `point_adjustments` (the existing record that Rewards
+    History reads), and a repeated request id (double click / retry) is answered with the first result and never applied twice."""
     _check_perm(a, "Users", "edit")
-    u = db.accounts.find_one({"_id": ObjectId(id)}) or db.users.find_one({"_id": ObjectId(id)})
+    try:
+        oid = ObjectId(id)
+    except Exception:
+        raise HTTPException(404, "Not found")
+    u = db.accounts.find_one({"_id": oid}) or db.users.find_one({"_id": oid})
     if not u: raise HTTPException(404, "Not found")
     _guard_account(a, u)
-    t = data.get("type","credit"); pts = int(data.get("points",0))
+    if not db.accounts.find_one({"_id": oid}):
+        raise HTTPException(409, "This legacy record has no account to adjust")
+    t = data.get("type","credit")
+    if t not in ("credit", "debit"):
+        raise HTTPException(400, "type must be credit or debit")
+    try:
+        pts = int(data.get("points",0))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Points must be a whole number")
     if pts <= 0: raise HTTPException(400, "Points must be > 0")
-    vp = u.get("visit_points",0); pp = u.get("pool_points",0)
-    if t == "credit":
-        db.accounts.update_one({"_id": ObjectId(id)}, {"$inc": {"pool_points": pts}})
-    else:
-        if vp+pp < pts: raise HTTPException(400, f"User has only {vp+pp} pts")
-        if pp >= pts: db.accounts.update_one({"_id": ObjectId(id)}, {"$inc": {"pool_points": -pts}})
+    rid = str(data.get("request_id") or "").strip()[:64]
+    claim = None
+    if rid:
+        claim = f"{id}:{rid}"
+        try:
+            db.point_adjustment_claims.insert_one({"_id": claim, "created_at": datetime.utcnow()})
+        except Exception as e:
+            if "duplicate" in str(e).lower() or "E11000" in str(e):
+                prev = db.point_adjustments.find_one({"user_id": id, "request_id": rid})
+                if not prev:
+                    raise HTTPException(409, "This adjustment is already being processed")
+                cur = db.accounts.find_one({"_id": oid}) or {}
+                v, p = _acct_balance(cur)
+                return {"message": f"{'Added' if prev.get('type')=='credit' else 'Deducted'} {prev.get('points')} pts (already applied)",
+                        "new_total": v + p, "visit_points": v, "pool_points": p, "duplicate": True}
+            raise
+    try:
+        if t == "credit":
+            db.accounts.update_one({"_id": oid}, {"$inc": {"pool_points": pts}})
+            visit_d, pool_d = 0, pts
         else:
-            rem = pts - pp
-            db.accounts.update_one({"_id": ObjectId(id)}, {"$set": {"pool_points":0,"visit_points":max(0,vp-rem)}})
-    db.point_adjustments.insert_one({"user_id":id,"type":t,"points":pts,"note":data.get("note",""),"created_at":datetime.utcnow()})
-    upd = db.accounts.find_one({"_id": ObjectId(id)}) or db.users.find_one({"_id": ObjectId(id)})
+            for _ in range(6):
+                cur = db.accounts.find_one({"_id": oid}) or {}
+                raw_v, raw_p = cur.get("visit_points"), cur.get("pool_points")
+                vp, pp = _acct_balance(cur)
+                if vp + pp < pts:
+                    raise HTTPException(400, f"User has only {vp+pp} pts")
+                take_pool = min(pp, pts); take_visit = pts - take_pool
+                flt = {"_id": oid,
+                       "visit_points": raw_v if raw_v is not None else {"$exists": False},
+                       "pool_points": raw_p if raw_p is not None else {"$exists": False}}
+                inc = {}
+                if take_visit: inc["visit_points"] = -take_visit
+                if take_pool: inc["pool_points"] = -take_pool
+                if db.accounts.update_one(flt, {"$inc": inc}).modified_count == 1:
+                    visit_d, pool_d = -take_visit, -take_pool
+                    break
+            else:
+                raise HTTPException(409, "The balance changed while deducting. Please try again.")
+        upd = db.accounts.find_one({"_id": oid}) or {}
+        v, p = _acct_balance(upd)
+        db.point_adjustments.insert_one({"user_id": id, "type": t, "points": pts, "note": data.get("note",""),
+                                         "created_at": datetime.utcnow(), "request_id": rid, "visit_delta": visit_d, "pool_delta": pool_d,
+                                         "balance_after": {"visit": v, "pool": p, "total": v + p}, "admin": a.get("full_name") or a.get("mobile") or ""})
+    except HTTPException:
+        if claim:
+            db.point_adjustment_claims.delete_one({"_id": claim})        # nothing was applied: the same request id may be retried
+        raise
     return {"message":f"{'Added' if t=='credit' else 'Deducted'} {pts} pts",
-            "new_total": upd.get("visit_points",0)+upd.get("pool_points",0)}
+            "new_total": v + p, "visit_points": v, "pool_points": p}
 
 # ===================== STATS =====================
 

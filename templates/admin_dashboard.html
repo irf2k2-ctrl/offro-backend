@@ -3911,7 +3911,12 @@ async function viewHistory(uid,uname){
   }).join(""):`<tr><td colspan="4" style="text-align:center;padding:20px;color:var(--muted)">No transactions yet</td></tr>`;
   document.getElementById("hist_table").innerHTML=html;
 }
+let _adjReturnTo = null, _adjKeep = false, _adjRid = '', _adjBusy = false;
+function _newAdjRid(){ try { return (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9_-]/g,'').slice(0,48); } catch(e) { return String(Date.now()); } }
 function openAdjust(uid,uname){
+  _adjRid = _newAdjRid(); _adjBusy = false;
+  if (!_adjKeep) _adjReturnTo = null;
+  _adjKeep = false;
   document.getElementById("adj_user_id").value=uid;
   document.getElementById("adjUserName").innerText=uname;
   document.getElementById("adj_points").value="";
@@ -3927,6 +3932,7 @@ function openWalletFromAcct(uid, uname) {
   setTimeout(() => viewHistory(uid, uname), 350);
 }
 function openAddPointsFromAcct(uid, uname) {
+  _adjReturnTo = {id: uid, name: uname}; _adjKeep = true;
   if (_acctDetailModal) _acctDetailModal.hide();
   setTimeout(() => {
     openAdjust(uid, uname);
@@ -3936,6 +3942,7 @@ function openAddPointsFromAcct(uid, uname) {
   }, 350);
 }
 function openDebitPointsFromAcct(uid, uname) {
+  _adjReturnTo = {id: uid, name: uname}; _adjKeep = true;
   if (_acctDetailModal) _acctDetailModal.hide();
   setTimeout(() => {
     openAdjust(uid, uname);
@@ -3946,16 +3953,22 @@ function openDebitPointsFromAcct(uid, uname) {
 }
 
 async function submitAdjustment(){
+  if (_adjBusy) return;                                   // a double click can never send two adjustments
   let uid=document.getElementById("adj_user_id").value;
   let type=document.getElementById("adj_type").value;
   let points=parseInt(document.getElementById("adj_points").value);
   let note=document.getElementById("adj_note").value.trim();
   if(!points||points<=0){document.getElementById("adj_msg").innerText="Enter valid points";return;}
-  let r=await fetch(`/admin/users/${uid}/adjust-points`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type,points,note}),credentials:"include"});
-  let data=await r.json();
-  if(!r.ok){document.getElementById("adj_msg").innerText=data.detail;return;}
-  if (adjustModal_inst) adjustModal_inst.hide();loadUsers();loadStats();
-  alert(`✅ ${data.message}\nNew total: ${data.new_total} pts`);
+  _adjBusy = true;
+  try {
+    let r=await fetch(`/admin/users/${uid}/adjust-points`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type,points,note,request_id:_adjRid}),credentials:"include"});
+    let data=await r.json();
+    if(!r.ok){document.getElementById("adj_msg").innerText=(typeof data.detail==='string'?data.detail:'Could not adjust points');return;}
+    if (adjustModal_inst) adjustModal_inst.hide();loadUsers();loadStats();
+    if (typeof loadAccounts === 'function') { try { loadAccounts(); } catch(e) {} }
+    alert(`✅ ${data.message}\nNew total: ${data.new_total} pts (Visit ${data.visit_points} · Pool ${data.pool_points})`);
+    if (_adjReturnTo) { const t = _adjReturnTo; _adjReturnTo = null; _acctPts = null; setTimeout(() => openAccountDetail(t.id, t.name), 350); }   // the Account View reopens with the fresh balance
+  } finally { _adjBusy = false; }
 }
 
 
@@ -8325,6 +8338,55 @@ function roleBadgeHtml(roles) {
   }).join('');
 }
 
+
+// ── Account View > Points tabs (Overview / Store Purchases / Share & Earn). Data: GET /admin/accounts/{id}/points (existing balance + ledger). ──
+let _acctPts = null;
+function _acctPtsOverviewHtml(o) {
+  const card = (n, l) => `<div class="col-6 col-md-4"><div class="card-stat" style="padding:14px 16px;"><h3 style="font-size:22px;">${n}</h3><p>${l}</p></div></div>`;
+  return `<div class="row g-3">${card(o.total_points||0,'Total Points')}${card(o.visit_points||0,'Visit Points')}${card(o.pool_points||0,'Pool Points')}</div>`;
+}
+function _acctPtsBadge(st) {
+  const c = {Success:'#1a6640', Credited:'#1a6640', Reversed:'#e67e22', Failed:'#c0392b', Pending:'#7f8c8d', Rejected:'#c0392b'}[st] || '#7f8c8d';
+  return `<span class="badge" style="background:${c};color:#fff;">${escHtml(st||'—')}</span>`;
+}
+function _acctPtsDate(v) { return v ? escHtml(String(v).replace('T',' ').substring(0,16)) : '—'; }
+function _acctPtsStoreHtml(rows) {
+  if (!rows.length) return '<p class="text-muted mb-0" style="font-size:13px;">No Store Subscription purchases with points yet.</p>';
+  return `<div class="table-responsive"><table class="table table-sm align-middle mb-0" style="font-size:13px;"><thead><tr>
+    <th>Store</th><th>Plan / duration</th><th>Points deducted</th><th>Date</th><th>Status</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td>${escHtml(r.store_name||'—')}</td><td>${escHtml((r.description||r.plan||'—'))}</td>
+      <td><strong>−${parseInt(r.points||0,10)}</strong></td><td style="font-size:12px;color:var(--muted);">${_acctPtsDate(r.date)}${r.reversed_at?`<br><span style="font-size:11px;">reversed ${_acctPtsDate(r.reversed_at)}</span>`:''}</td>
+      <td>${_acctPtsBadge(r.status)}</td></tr>`).join('') + '</tbody></table></div>';
+}
+function _acctPtsShareHtml(rows) {
+  if (!rows.length) return '<p class="text-muted mb-0" style="font-size:13px;">No Share &amp; Earn referral activity yet.</p>';
+  return `<div class="table-responsive"><table class="table table-sm align-middle mb-0" style="font-size:13px;"><thead><tr>
+    <th>Points earned</th><th>Referred customer</th><th>Date</th><th>Status</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td><strong>${r.status==='Credited'?'+':''}${parseInt(r.points||0,10)}</strong></td>
+      <td style="font-family:monospace;">${escHtml(r.customer||'—')}${r.country?` <span style="font-size:11px;color:var(--muted);">${escHtml(r.country)}</span>`:''}</td>
+      <td style="font-size:12px;color:var(--muted);">${_acctPtsDate(r.date)}</td><td>${_acctPtsBadge(r.status)}</td></tr>`).join('') + '</tbody></table></div>';
+}
+async function acctPtsTab(tab) {
+  const box = document.getElementById('acctPtsBox'); if (!box) return;
+  box.querySelectorAll('[data-pts-tab]').forEach(b => b.classList.toggle('active', b.dataset.ptsTab === tab));
+  const body = document.getElementById('acctPtsBody'); if (!body) return;
+  const id = box.dataset.acct;
+  body.innerHTML = '<div class="text-muted" style="font-size:13px;">Loading…</div>';
+  try {
+    if (!_acctPts || _acctPts.id !== id || _acctPts.stale) {
+      const r = await fetch(`/admin/accounts/${encodeURIComponent(id)}/points`, {credentials:'include'});
+      if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || 'HTTP ' + r.status);
+      _acctPts = {id, data: await r.json(), stale: false};
+    }
+    const d = _acctPts.data;
+    if (document.getElementById('acctPtsBox')?.dataset.acct !== id) return;
+    const sc = document.getElementById('acctPtsScans'); if (sc) sc.textContent = d.overview.qr_scans;
+    body.innerHTML = tab === 'store' ? _acctPtsStoreHtml(d.store_purchases) : tab === 'share' ? _acctPtsShareHtml(d.share_earn) : _acctPtsOverviewHtml(d.overview);
+  } catch (e) {
+    body.innerHTML = `<div class="text-danger" style="font-size:13px;">Could not load points: ${escHtml(e.message)}</div>`;
+  }
+}
+
 let _acctDetailModal;
 async function openAccountDetail(accountId, name) {
   if (!_acctDetailModal) {
@@ -8335,6 +8397,8 @@ async function openAccountDetail(accountId, name) {
   if (titleEl) titleEl.textContent = '🧑‍💼 ' + (name || 'Account Details');
   if (bodyEl)  bodyEl.innerHTML = '<div class="text-center py-5"><div class="spinner-border" style="color:var(--primary);"></div><p class="mt-3 text-muted">Loading...</p></div>';
   _acctDetailModal.show();
+  _acctPts = null;
+  _adjReturnTo = null;
 
   try {
     const r = await fetch(`/admin/accounts/${accountId}`, {credentials:'include'});
@@ -8472,28 +8536,17 @@ function renderAccountDetailHTML(d) {
       </button>
     </div>
 
-    <!-- Stats cards -->
-    <div class="row g-3 mb-4">
-      <div class="col-6 col-md-3">
-        <div class="card-stat" style="padding:14px 16px;">
-          <h3 style="font-size:22px;">${totalPts}</h3><p>Total Points</p>
+    <!-- Points: Overview / Store Purchases / Share & Earn (QR scans are a separate activity statistic, not a points category) -->
+    <div id="acctPtsBox" data-acct="${escHtml(acctId)}" style="background:#fff;border:1px solid var(--border);border-radius:12px;padding:14px 20px 16px;margin-bottom:16px;">
+      <div class="d-flex align-items-center justify-content-between flex-wrap" style="border-bottom:1px solid var(--border);margin-bottom:12px;">
+        <div class="d-flex flex-wrap">
+          <button type="button" class="pay-tab active" data-pts-tab="overview" onclick="acctPtsTab('overview')">Points Overview</button>
+          <button type="button" class="pay-tab" data-pts-tab="store" onclick="acctPtsTab('store')">Store Purchases</button>
+          <button type="button" class="pay-tab" data-pts-tab="share" onclick="acctPtsTab('share')">Share &amp; Earn</button>
         </div>
+        <span style="font-size:12px;color:var(--muted);padding:0 4px 6px;">QR Scans: <strong id="acctPtsScans" style="color:var(--text,#2c3e35);">${d.scans||0}</strong></span>
       </div>
-      <div class="col-6 col-md-3">
-        <div class="card-stat" style="padding:14px 16px;">
-          <h3 style="font-size:22px;">${visitPts}</h3><p>Visit Points</p>
-        </div>
-      </div>
-      <div class="col-6 col-md-3">
-        <div class="card-stat" style="padding:14px 16px;">
-          <h3 style="font-size:22px;">${poolPts}</h3><p>Pool Points</p>
-        </div>
-      </div>
-      <div class="col-6 col-md-3">
-        <div class="card-stat" style="padding:14px 16px;">
-          <h3 style="font-size:22px;">${d.scans||0}</h3><p>QR Scans</p>
-        </div>
-      </div>
+      <div id="acctPtsBody">${_acctPtsOverviewHtml({total_points: totalPts, visit_points: visitPts, pool_points: poolPts})}</div>
     </div>
 
     <!-- Profile info -->
