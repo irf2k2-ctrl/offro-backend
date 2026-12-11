@@ -226,8 +226,8 @@
     var p = st.prices, c = cur(), isIn = p.is_india, rows = '';
     var head = function (a, b) { return h`<thead><tr><th>${a}</th><th>${b}</th><th>Tax</th><th>Total payable</th><th>Status</th><th>Actions</th></tr></thead>`; };
     if (st.tab === 'store') {
-      rows = head('Plan', 'Price') + '<tbody>' + p.store_plans.map(function (r) {
-        return h`<tr><td><b>${r.label}</b></td><td>${r.configured ? money(c, r.price) : 'Not configured'}</td><td>${r.configured ? taxText(p.tax) : '-'}</td><td>${money(c, r.total)}</td><td>${raw(pill(r.active, r.configured))}</td><td>${raw(actionsCell('store', r, { id: r.id, toggle: !isIn, note: 'Live' }))}</td></tr>`;
+      rows = h`<thead><tr><th>Plan</th><th>Price</th><th>Tax</th><th>Total payable</th><th>Points Required</th><th>Status</th><th>Actions</th></tr></thead>` + '<tbody>' + p.store_plans.map(function (r) {
+        return h`<tr><td><b>${r.label}</b></td><td>${r.configured ? money(c, r.price) : 'Not configured'}</td><td>${r.configured ? taxText(p.tax) : '-'}</td><td>${money(c, r.total)}</td><td>${r.points_required ? r.points_required + ' points' : 'Not offered'}</td><td>${raw(pill(r.active, r.configured))}</td><td>${raw(actionsCell('store', r, { id: r.id, toggle: !isIn, note: 'Live' }))}</td></tr>`;
       }).join('') + '</tbody>';
     } else if (st.tab === 'infl') {
       var r = p.influencer;
@@ -258,7 +258,8 @@
     if (e.key === 'store') {
       var r = p.store_plans.filter(function (x) { return x.id === e.id; })[0] || {};
       title = 'Edit ' + (r.label || 'plan') + ' price';
-      f = field('pp_f_price', 'Price (' + sym + ')', e.vals ? e.vals.price : (r.price === null ? '' : r.price), 'number', 'min="0" step="any"');
+      f = field('pp_f_price', 'Price (' + sym + ')', e.vals ? e.vals.price : (r.price === null ? '' : r.price), 'number', 'min="0" step="any"') +
+          field('pp_f_points', 'Points Required (Pay by Points; 0 = not offered)', e.vals && e.vals.points !== undefined ? e.vals.points : (r.points_required || 0), 'number', 'min="0" step="1"');
     } else if (e.key === 'infl') {
       title = 'Edit influencer subscription fee';
       f = field('pp_f_price', 'Fee (' + sym + ')', e.vals ? e.vals.price : (p.influencer.price === null ? '' : p.influencer.price), 'number', 'min="0" step="any"');
@@ -410,14 +411,14 @@
   async function onSave() {
     var e = st.edit, section = SECTION_OF[st.tab], body;
     if (!e) return;
-    if (e.key === 'store') body = { plans: [{ id: e.id, price: val('pp_f_price') }] };
+    if (e.key === 'store') body = { plans: [{ id: e.id, price: val('pp_f_price'), points_required: val('pp_f_points') }] };
     else if (e.key === 'infl') { body = { fee: val('pp_f_price') }; if ($('pp_f_gst')) body.gst_percent = val('pp_f_gst'); }
     else if (e.key === 'banner') body = { price_per_day: val('pp_f_price') };
     else body = { price_per_day: val('pp_f_price'), free_product_limit: val('pp_f_free'), product_max_validity_days: val('pp_f_valid') };
     try {
       await put('/countries/' + encodeURIComponent(st.country) + '/prices/' + section, body);
       st.edit = null; await afterSave(true);
-    } catch (er) { e.err = er.message; e.vals = { price: val('pp_f_price'), free: val('pp_f_free'), valid: val('pp_f_valid'), gst: $('pp_f_gst') ? val('pp_f_gst') : undefined }; render(); }
+    } catch (er) { e.err = er.message; e.vals = { price: val('pp_f_price'), points: $('pp_f_points') ? val('pp_f_points') : undefined, free: val('pp_f_free'), valid: val('pp_f_valid'), gst: $('pp_f_gst') ? val('pp_f_gst') : undefined }; render(); }
   }
   async function onToggle(key, id, to) {
     var on = to === '1', section = SECTION_OF[st.tab], body;

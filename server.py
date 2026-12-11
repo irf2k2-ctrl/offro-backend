@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
 from routers import admin, users, public, merchant_app, popup_campaigns, webhook, wa_chat, wa_template_test, wa_campaigns, dashboard_auth, maps, places, smart_link
 from routers import autopay
+from routers import share_earn
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
 from routers import admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
@@ -46,6 +47,9 @@ app.include_router(webhook.router)          # WhatsApp Cloud API webhook — no 
 app.include_router(autopay.merchant_router)  # /merchant/autopay/* (Razorpay UPI AutoPay, India)
 app.include_router(autopay.admin_router)    # POST /admin/accounts/{id}/stores/{id}/autopay/cancel (Admin Dashboard)
 app.include_router(autopay.webhook_router)   # POST /webhooks/razorpay (signed, idempotent)
+app.include_router(share_earn.user_router)    # /user/share-earn/* (Share & Earn, customer)
+app.include_router(share_earn.public_router)  # /share-earn/claim, /share-earn/image/{ISO}
+app.include_router(share_earn.admin_router, prefix="/admin")  # /admin/share-earn/* (Super Admin only, audited)
 app.include_router(wa_chat.router, prefix="/admin")  # WhatsApp Live Chat admin API
 app.include_router(wa_template_test.router, prefix="/admin")  # single-recipient template TEST (off unless WHATSAPP_TEMPLATE_TEST_ENABLED=1)
 app.include_router(wa_campaigns.router, prefix="/admin")  # WhatsApp Campaign Manager 2A: permission-gated admin API; sends nothing
@@ -335,6 +339,20 @@ def startup():
         collaborations.ensure_indexes()
     except Exception as e:
         print(f"⚠️  collaboration indexes skipped: {e}")
+    # Pay by Reward Points: unique indexes the duplicate protection relies on (a points payment is refused until they exist)
+    try:
+        from routers import merchant_app as _ma_points
+        if not _ma_points.ensure_points_indexes_safe():
+            print("⚠️  Pay by Points indexes NOT created: points payments are refused until they exist (see logs)")
+    except Exception as e:
+        print(f"⚠️  Pay by Points indexes skipped ({type(e).__name__})")
+    # Share & Earn collections (new; indexes only, nothing is written)
+    try:
+        from services import share_earn as _share_earn
+        if not _share_earn.ensure_indexes_safe():
+            print("⚠️  Share & Earn indexes skipped (see logs)")
+    except Exception as e:
+        print(f"⚠️  Share & Earn indexes skipped ({type(e).__name__})")
     # WhatsApp consent + webhook de-dupe collections (Phase 1)
     try:
         from services import wa_consent as _wa_consent

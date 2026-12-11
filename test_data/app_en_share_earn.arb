@@ -1,0 +1,204 @@
+{
+  "shareEarnHeading": "Share & Earn",
+  "@shareEarnHeading": {
+    "description": "Share & Earn name: card badge, Profile row and screen heading",
+    "x-screen": "share_earn"
+  },
+  "shareEarnRewardPoints": "Reward Points",
+  "@shareEarnRewardPoints": {
+    "description": "Label: Reward Points",
+    "x-screen": "share_earn"
+  },
+  "shareEarnHowItWorks": "How it works",
+  "@shareEarnHowItWorks": {
+    "description": "Share & Earn card button and panel title",
+    "x-screen": "share_earn"
+  },
+  "shareEarnTermsLink": "Terms & conditions",
+  "@shareEarnTermsLink": {
+    "description": "Share & Earn card button and panel title",
+    "x-screen": "share_earn"
+  },
+  "shareEarnTermsText": "1. Rewards apply to eligible referrals only.\n2. Rewards are credited after successful registration and campaign requirements are met.\n3. Self-referrals, duplicate or fraudulent accounts are not eligible.\n4. OffrO may modify or end the programme at any time.",
+  "@shareEarnTermsText": {
+    "description": "Share & Earn terms and conditions (moved from the admin dashboard); lines are separated by a line break",
+    "x-screen": "share_earn",
+    "x-max-length": 1000
+  },
+  "shareEarnPointsPerReferral": "points per successful referral",
+  "@shareEarnPointsPerReferral": {
+    "description": "Card line after the points number, e.g. '1 points per successful referral'",
+    "x-screen": "share_earn"
+  },
+  "shareEarnShared": "Shared",
+  "@shareEarnShared": {
+    "description": "Card statistic: number of shares",
+    "x-screen": "share_earn"
+  },
+  "shareEarnRegistered": "Registered",
+  "@shareEarnRegistered": {
+    "description": "Card statistic: number of registered referrals",
+    "x-screen": "share_earn"
+  },
+  "shareEarnSuccessfulReferral": "Successful referral",
+  "@shareEarnSuccessfulReferral": {
+    "description": "Referral status label",
+    "x-screen": "share_earn"
+  },
+  "shareEarnPendingReferral": "Pending referral",
+  "@shareEarnPendingReferral": {
+    "description": "Referral status label",
+    "x-screen": "share_earn"
+  },
+  "shareEarnLimitReached": "Referral limit reached",
+  "@shareEarnLimitReached": {
+    "description": "Shown instead of the WhatsApp button when the limit is reached",
+    "x-screen": "share_earn"
+  },
+  "shareEarnLimitReachedHint": "You have earned the maximum rewards for this campaign.",
+  "@shareEarnLimitReachedHint": {
+    "description": "Hint under the limit-reached label",
+    "x-screen": "share_earn"
+  },
+  "shareEarnWhatsApp": "WhatsApp",
+  "@shareEarnWhatsApp": {
+    "description": "Share button label",
+    "x-screen": "share_earn"
+  },
+  "shareEarnShareMessage": "Save more with OffrO! Join using my link and start earning rewards. 💚",
+  "@shareEarnShareMessage": {
+    "description": "Message sent with the referral link when the app language is Arabic (English uses the admin-configured message of the country)",
+    "x-screen": "share_earn",
+    "x-max-length": 300
+  },
+  "shareEarnDownload": "Download OffrO",
+  "@shareEarnDownload": {
+    "description": "Download call to action",
+    "x-screen": "share_earn"
+  },
+  "shareEarnStatusSuccess": "Referral successful",
+  "@shareEarnStatusSuccess": {
+    "description": "Referral status message",
+    "x-screen": "share_earn"
+  },
+  "shareEarnStatusAlreadyRegistered": "Referral already registered",
+  "@shareEarnStatusAlreadyRegistered": {
+    "description": "Referral status message",
+    "x-screen": "share_earn"
+  },
+  "shareEarnStatusInvalid": "Invalid referral",
+  "@shareEarnStatusInvalid": {
+    "description": "Referral status message",
+    "x-screen": "share_earn"
+  },
+  "shareEarnStatusFailed": "Unable to process referral",
+  "@shareEarnStatusFailed": {
+    "description": "Referral status message",
+    "x-screen": "share_earn"
+  },
+  "shareEarnShareFailed": "Could not open sharing. Please try again.",
+  "@shareEarnShareFailed": {
+    "description": "Error message when sharing cannot be opened",
+    "x-screen": "share_earn"
+  },
+  "shareEarnStep1": "Share your link with friends who are new to OffrO.",
+  "@shareEarnStep1": {
+    "description": "How it works, step 1",
+    "x-screen": "share_earn"
+  },
+  "shareEarnStep2": "Your friend installs OffrO and registers with their mobile number.",
+  "@shareEarnStep2": {
+    "description": "How it works, step 2",
+    "x-screen": "share_earn"
+  },
+  "shareEarnStep3": "They verify their mobile number with an OTP.",
+  "@shareEarnStep3": {
+    "description": "How it works, step 3",
+    "x-screen": "share_earn"
+  },
+  "shareEarnEarnLine": "Earn {points} for every successful referral.",
+  "@shareEarnEarnLine": {
+    "description": "How it works, last line; {points} is the number with its word, e.g. '1 point' or '50 points'",
+    "x-screen": "share_earn",
+    "placeholders": {
+      "points": {
+        "type": "String"
+      }
+    }
+  },
+  "shareEarnPointSingular": "point",
+  "@shareEarnPointSingular": {
+    "description": "Word for 1 point",
+    "x-screen": "share_earn"
+  },
+  "shareEarnPointsWord": "points",
+  "@shareEarnPointsWord": {
+    "description": "Word for several points",
+    "x-screen": "share_earn"
+  },
+  "shareEarnActivityTitle": "Share & Earn reward",
+  "@shareEarnActivityTitle": {
+    "description": "Activity row title",
+    "x-screen": "share_earn"
+  },
+  "shareEarnActivityScreenTitle": "Share & Earn activity",
+  "@shareEarnActivityScreenTitle": {
+    "description": "My Activity screen title",
+    "x-screen": "share_earn"
+  },
+  "shareEarnActivityCreditsTitle": "Reward credits",
+  "@shareEarnActivityCreditsTitle": {
+    "description": "My Activity section title",
+    "x-screen": "share_earn"
+  },
+  "shareEarnActivityNone": "No Share & Earn rewards yet.",
+  "@shareEarnActivityNone": {
+    "description": "My Activity empty state",
+    "x-screen": "share_earn"
+  },
+  "shareEarnActivityOff": "Share & Earn is not available right now.",
+  "@shareEarnActivityOff": {
+    "description": "My Activity message when the campaign is off",
+    "x-screen": "share_earn"
+  },
+  "shareEarnActivityLoadFailed": "Could not load your Share & Earn activity.",
+  "@shareEarnActivityLoadFailed": {
+    "description": "My Activity load error",
+    "x-screen": "share_earn"
+  },
+  "shareEarnPointsEarned": "Points earned",
+  "@shareEarnPointsEarned": {
+    "description": "My Activity statistic",
+    "x-screen": "share_earn"
+  },
+  "shareEarnImageHeadline": "Invite friends to OffrO",
+  "@shareEarnImageHeadline": {
+    "description": "Headline of the generated share card (used only when no campaign image is set)",
+    "x-screen": "share_earn"
+  },
+  "walletVouchersEmptyTitle": "No vouchers yet",
+  "@walletVouchersEmptyTitle": {
+    "description": "Rewards tab: empty vouchers state",
+    "x-screen": "wallet"
+  },
+  "walletVouchersEmptyNote": "Vouchers you redeem will appear here once they are allocated to you.",
+  "@walletVouchersEmptyNote": {
+    "description": "Rewards tab: empty vouchers state",
+    "x-screen": "wallet"
+  },
+  "walletVoucherAllocated": "Allocated",
+  "@walletVoucherAllocated": {
+    "description": "Rewards tab: voucher status",
+    "x-screen": "wallet"
+  },
+  "walletVoucherCode": "Voucher code",
+  "@walletVoucherCode": {
+    "description": "Rewards tab: voucher code label",
+    "x-screen": "wallet"
+  },
+  "shareEarnProfileNote": "Your referrals and rewards",
+  "@shareEarnProfileNote": {
+    "description": "Profile > My Activity: note under the Share & Earn row",
+    "x-screen": "profile"
+  }
+}

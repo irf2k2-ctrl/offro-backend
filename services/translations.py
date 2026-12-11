@@ -180,30 +180,101 @@ def ensure_indexes_safe() -> bool:
 
 
 # ── registry (keys come from the app) ─────────────────────────────────────────────────────────────────────────────────
+def _key_doc(e: dict) -> dict:
+    """The registry document for one app key (shared by sync_keys and register_missing_keys)."""
+    key = str(e.get("key", ""))
+    if not _KEY_RE.match(key):
+        raise TranslationError("invalid_key", 422, {"key": key[:60]})
+    english = str(e.get("english", ""))
+    group = str(e.get("group") or "app")
+    if group not in TRACKS:
+        raise TranslationError("invalid_group", 422, {"key": key})
+    return {"key": key, "english": english,
+            "placeholders": sorted(set(e.get("placeholders") or extract_placeholders(english))),
+            "is_plural": bool(e.get("is_plural", False)), "group": group,
+            "screen_group": str(e.get("screen_group", ""))[:60], "description": str(e.get("description", ""))[:300],
+            "max_length": min(int(e.get("max_length") or DEFAULT_MAX_LENGTH), ABSOLUTE_MAX_LENGTH),
+            "deprecated": False, "schema": SCHEMA, "synced_at": datetime.utcnow()}
+
+
 def sync_keys(entries: list) -> dict:
     """Upsert the key registry from the app's keys. Keys absent from `entries` are marked deprecated, never deleted. Returns counts.
     Each entry: key, english, optional placeholders, is_plural, group (app|legal), screen_group, description, max_length."""
     seen, added, updated = set(), 0, 0
     for e in entries:
-        key = str(e.get("key", ""))
-        if not _KEY_RE.match(key):
-            raise TranslationError("invalid_key", 422, {"key": key[:60]})
-        english = str(e.get("english", ""))
-        group = str(e.get("group") or "app")
-        if group not in TRACKS:
-            raise TranslationError("invalid_group", 422, {"key": key})
-        doc = {"key": key, "english": english,
-               "placeholders": sorted(set(e.get("placeholders") or extract_placeholders(english))),
-               "is_plural": bool(e.get("is_plural", False)), "group": group,
-               "screen_group": str(e.get("screen_group", ""))[:60], "description": str(e.get("description", ""))[:300],
-               "max_length": min(int(e.get("max_length") or DEFAULT_MAX_LENGTH), ABSOLUTE_MAX_LENGTH),
-               "deprecated": False, "schema": SCHEMA, "synced_at": datetime.utcnow()}
+        doc = _key_doc(e)
+        key = doc["key"]
         res = db[KEYS].update_one({"key": key}, {"$set": doc}, upsert=True)
         added += 1 if res.upserted_id is not None else 0
         updated += 0 if res.upserted_id is not None else 1
         seen.add(key)
     dep = db[KEYS].update_many({"key": {"$nin": list(seen)}, "kind": {"$ne": "document"}, "deprecated": {"$ne": True}}, {"$set": {"deprecated": True}})
     return {"added": added, "updated": updated, "deprecated": dep.modified_count}
+
+
+def register_missing_keys(entries: list) -> dict:
+    """ADD-ONLY registration: inserts the keys that are not in the registry yet and touches nothing else. An existing key (even a
+    deprecated one) is never updated, re-activated or deleted, and no other key is deprecated. Same registry document as sync_keys.
+    Returns {"added": n, "skipped_existing": n, "added_keys": [...]}."""
+    added, skipped, keys = 0, 0, []
+    for e in entries:
+        doc = _key_doc(e)
+        res = db[KEYS].update_one({"key": doc["key"]}, {"$setOnInsert": doc}, upsert=True)
+        if res.upserted_id is not None:
+            added += 1
+            keys.append(doc["key"])
+        else:
+            skipped += 1
+    return {"added": added, "skipped_existing": skipped, "added_keys": sorted(keys)}
+
+
+def registration_report(entries: list, lang: str = "", texts=None, prefixes=()) -> dict:
+    """READ-ONLY: which of the app's keys are not registered yet, and (when `lang` + `texts` are given) which registered keys that start
+    with one of `prefixes` still have no value in `lang`. Writes nothing."""
+    registered = {k["key"]: k for k in db[KEYS].find({}, {"key": 1, "deprecated": 1})}
+    unregistered = sorted(e["key"] for e in entries if e["key"] not in registered)
+    deprecated = sorted(e["key"] for e in entries if registered.get(e["key"], {}).get("deprecated"))
+    out = {"app_keys": len(entries), "registered": len(entries) - len(unregistered), "unregistered": unregistered,
+           "deprecated_in_registry": deprecated}
+    if lang and texts is not None:
+        pre = tuple(p for p in (prefixes or ()) if p)
+        have = {v["key"] for v in db[VALUES].find({"lang": lang}, {"key": 1})}
+        out["without_value"] = sorted(k for k in texts if (not pre or k.startswith(pre)) and k in registered and k not in have)
+    return out
+
+
+def seed_missing_values(lang: str, texts: dict, prefixes, actor_id: str = "sync-tool") -> dict:
+    """Stores `texts` (key -> text, e.g. the bundled Arabic from the app's ARB) as WORKING values for registered keys that start with one
+    of `prefixes` and have NO value yet in `lang`. Never overwrites an existing value, never touches other keys, never publishes
+    (the values show as Modified until an admin uses Publish Changes). Every text passes validate_value, the same rules as a manual edit.
+    Returns counts and the invalid keys."""
+    require_env("edit")
+    language = get_language(lang)
+    if language["status"] == "disabled":
+        raise TranslationError("language_disabled", 409)
+    prefixes = tuple(p for p in (prefixes or ()) if p)
+    if not prefixes:
+        raise TranslationError("prefix_required", 422, "Name the key prefixes to seed; nothing is seeded for every key")
+    seeded, existing, invalid, unregistered = [], 0, {}, []
+    for key in sorted(texts):
+        if not key.startswith(prefixes):
+            continue
+        kd = db[KEYS].find_one({"key": key})
+        if not kd or kd.get("deprecated") or kd.get("is_plural"):
+            unregistered.append(key)
+            continue
+        if db[VALUES].find_one({"lang": lang, "key": key}):
+            existing += 1
+            continue
+        try:
+            clean = validate_value(kd, texts[key])
+        except TranslationError as e:
+            invalid[key] = e.code
+            continue
+        track = track_of(kd)
+        _store_value(lang, key, track, clean, effective_status(published_strings(track, lang), key, clean), actor_id, "seed")
+        seeded.append(key)
+    return {"seeded": len(seeded), "seeded_keys": seeded, "already_had_value": existing, "invalid": invalid, "not_registered": unregistered}
 
 
 def get_key(key: str) -> dict:

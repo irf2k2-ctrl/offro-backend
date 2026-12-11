@@ -302,6 +302,22 @@ def _cp(code: str) -> dict:
     return db.country_prices.find_one({"country_code": code}) or {}
 
 
+def _points(v) -> int:
+    """Points Required to pay for a store plan with Reward Points. 0 (or missing / invalid) = the plan cannot be paid with points."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _clean_points(v) -> int:
+    """Admin input for Points Required: a whole number >= 0 (blank is treated as 0 = points not offered for this plan)."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return 0
+    return whole(v, "Points required", 0)
+
+
 def _row_money(price, tax: dict) -> dict:
     if price is None:
         return {"price": None, "tax_amount": None, "total": None}
@@ -322,7 +338,8 @@ def read_prices(code: str) -> dict:
     if india:
         d = _pricing_doc()
         plans = d.get("plans") or INDIA_DEFAULT_PLANS
-        out["store_plans"] = [{"id": p.get("id"), "label": p.get("label"), "configured": True, "active": True, **_row_money(p.get("price"), tax)}
+        out["store_plans"] = [{"id": p.get("id"), "label": p.get("label"), "configured": True, "active": True,
+                               "points_required": _points(p.get("points_required")), **_row_money(p.get("price"), tax)}
                               for p in plans]
         isub = d.get("influencer_subscription", {}) or {}
         itax = {"label": "GST", "percent": float(isub.get("gst_percent", d.get("gst_percent", 18)) or 0), "configured": True,
@@ -344,9 +361,11 @@ def read_prices(code: str) -> dict:
     for pid, label in PLAN_IDS:
         s = saved.get(pid)
         if s and s.get("price") is not None:
-            rows.append({"id": pid, "label": label, "configured": True, "active": bool(s.get("active", True)), **_row_money(float(s["price"]), tax)})
+            rows.append({"id": pid, "label": label, "configured": True, "active": bool(s.get("active", True)),
+                         "points_required": _points(s.get("points_required")), **_row_money(float(s["price"]), tax)})
         else:
-            rows.append({"id": pid, "label": label, "configured": False, "active": False, **_row_money(None, tax)})
+            rows.append({"id": pid, "label": label, "configured": False, "active": False, "points_required": _points(s.get("points_required") if s else None),
+                         **_row_money(None, tax)})
     out["store_plans"] = rows
     inf = cp.get("influencer")
     out["influencer"] = ({"configured": True, "active": bool(inf.get("enabled", False)), "tax": tax, **_row_money(float(inf["fee"]), tax)}
@@ -403,11 +422,16 @@ def _save_india(section: str, data: dict) -> None:
         out = []
         for p in cur:
             n = newp.get(str(p.get("id")))
-            if n is not None and "price" in n:
-                price = money(n["price"], f"{p.get('label')} price")
-                if price < 1:
-                    _bad(f"{p.get('label')} price must be at least 1")
-                out.append({**p, "price": int(price) if price == int(price) else price})
+            if n is not None and ("price" in n or "points_required" in n):
+                q = dict(p)
+                if "price" in n:
+                    price = money(n["price"], f"{p.get('label')} price")
+                    if price < 1:
+                        _bad(f"{p.get('label')} price must be at least 1")
+                    q["price"] = int(price) if price == int(price) else price
+                if "points_required" in n:
+                    q["points_required"] = _clean_points(n["points_required"])
+                out.append(q)
             else:
                 out.append(p)
         _upsert_pricing({"plans": out})
@@ -464,6 +488,8 @@ def _save_other(code: str, section: str, data: dict) -> None:
                     _bad("Plan price must be greater than 0")
             if "active" in p:
                 cur["active"] = bool(p["active"])
+            if "points_required" in p:
+                cur["points_required"] = _clean_points(p["points_required"])
             if cur.get("price") is None:
                 _bad("Set a price before activating a plan")
             cur.setdefault("active", True)
