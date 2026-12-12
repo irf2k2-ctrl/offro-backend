@@ -247,10 +247,14 @@ def test_changing_template_clears_header_media(admin):
     assert patch(c["id"], template={"name": "offro_offer", "language": "en"}).json()["header_media"] is None
 
 
-def test_only_drafts_are_editable_and_deletable_states(admin):
+def test_only_drafts_are_editable_and_scheduled_or_running_are_not_deletable(admin):
+    # Permanent delete now also covers ready / completed campaigns (see test_wa_admin_enhancements.py); a scheduled one must be
+    # cancelled first.
     cid, _ = ready_campaign()
     assert patch(cid, name="Changed").status_code == 409
+    assert act(cid, "schedule", **confirm_body(cid)).status_code == 200
     assert client.delete("%s/%s" % (BASE, cid), headers=H("adm")).status_code == 409
+    assert _DB[M.CAMPAIGNS].count_documents({}) == 1
     act(cid, "cancel")
     assert patch(cid, name="Changed").status_code == 409
     assert client.delete("%s/%s" % (BASE, cid), headers=H("adm")).status_code == 200

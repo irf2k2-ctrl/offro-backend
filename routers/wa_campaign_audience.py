@@ -10,6 +10,8 @@ Audience only: NOTHING here sends a message, calls Meta, or queues anything.
     POST   /audience/imports/csv           add     multipart upload, field "file" (CSV only)
     GET    /audience/imports               view    stored imports (summaries)
     GET    /audience/imports/{id}          view    one import: counts + rejected/duplicate rows (row number + reason)
+    PATCH  /audience/imports/{id}          edit    rename the import (display name only; numbers and id are untouched; audited)
+    GET    /audience/imports/{id}/contacts view    masked numbers of the import + current consent status (for Bulk Record Consent)
     DELETE /audience/imports/{id}          delete  remove the stored import (audited)
     POST   /audience/preview               view    combined, deduped audience with per-recipient eligibility
 
@@ -25,6 +27,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from routers.dashboard_auth import require_permission
 from services import wa_audience as AU
 from services import wa_campaign_audit as audit
+from services import wa_consent as consent
+from services.wa_webhook_security import mask_phone
 from services.wa_webhook_security import exc_summary
 
 logger = logging.getLogger("offro.wa_campaigns.audience")
@@ -133,6 +137,62 @@ async def get_import(import_id: str, user: dict = Depends(require_permission(MOD
     if not doc:
         raise HTTPException(404, "Import not found")
     return {**AU.import_summary(doc), "problems": AU.rejected_rows(doc, 1000)}
+
+
+@router.patch("/imports/{import_id}")
+async def rename_import(import_id: str, request: Request, user: dict = Depends(require_permission(MODULE, "edit"))):
+    body = await _json_object(request)
+    if set(body) - {"name"}:
+        raise HTTPException(400, "Only 'name' can be changed.")
+    try:
+        name = AU.clean_list_name(body.get("name"))
+    except AU.AudienceError as e:
+        raise HTTPException(400, {"code": e.code, "message": e.message})
+    admin = audit.admin_ref(user)
+    try:
+        before = AU.get_import(import_id)
+    except Exception as e:
+        raise _unavailable(e, "import")
+    if not before:
+        raise HTTPException(404, "Import not found")
+    try:
+        audit.record("audience.import_rename", admin, outcome="attempt", strict=True, target={"import_id": import_id},
+                     details={"old_name": before.get("name") or before.get("filename") or "", "new_name": name})
+    except audit.AuditWriteError:
+        raise HTTPException(503, "Could not write the audit entry - nothing was renamed")
+    try:
+        doc = AU.rename_import(import_id, name, admin)
+    except Exception as e:
+        raise _unavailable(e, "rename")
+    if not doc:
+        raise HTTPException(404, "Import not found")
+    audit.record("audience.import_rename", admin, outcome="renamed", target={"import_id": import_id}, details={"new_name": name})
+    return AU.import_summary(doc)
+
+
+@router.get("/imports/{import_id}/contacts")
+async def import_contacts(import_id: str, offset: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=500),
+                          user: dict = Depends(require_permission(MODULE, "view"))):
+    """The valid numbers of one import, MASKED, each with its current consent status. `ref` is the position in the import: the
+    consent endpoint resolves the real number on the server, so full numbers never reach the browser."""
+    try:
+        doc = AU.get_import(import_id)
+        if not doc:
+            raise HTTPException(404, "Import not found")
+        recs = doc.get("recipients", [])
+        chunk = recs[offset:offset + limit]
+        status = {}
+        phones = [r["phone"] for r in chunk]
+        for c in consent.db[consent.CONTACTS].find({"_id": {"$in": phones}}, {"status": 1}):
+            status[c["_id"]] = c.get("status")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _unavailable(e, "contacts")
+    items = [{"ref": offset + i, "phone_masked": mask_phone(r["phone"]), "name": r.get("name", ""),
+              "consent": status.get(r["phone"]) or "none"} for i, r in enumerate(chunk)]
+    return {"import_id": import_id, "name": doc.get("name") or doc.get("filename") or "", "total": len(recs), "offset": offset,
+            "items": items}
 
 
 @router.delete("/imports/{import_id}")

@@ -339,6 +339,23 @@ def _parse_consent_time(value):
     return dt
 
 
+def validate_admin_consent_fields(source, evidence_ref, consented_at, attested, admin) -> None:
+    """The shared (non-phone) validation of an admin consent record, WITHOUT touching the database. Raises AdminConsentError.
+    record_admin_consent applies exactly these rules; the bulk endpoint calls this first so invalid evidence refuses the whole
+    request before anything is written."""
+    admin = admin if isinstance(admin, dict) else {}
+    if not str(admin.get("id", "")).strip():
+        raise AdminConsentError("admin_required")
+    if source not in ADMIN_CONSENT_SOURCES:
+        raise AdminConsentError("invalid_source")
+    if len(str(evidence_ref or "").strip()) < 6:
+        raise AdminConsentError("evidence_required")
+    if _parse_consent_time(consented_at) is None:
+        raise AdminConsentError("invalid_timestamp")
+    if attested is not True:
+        raise AdminConsentError("attestation_required")
+
+
 def record_admin_consent(phone, source, evidence_ref, consented_at, admin, attested, note="") -> dict:
     """Returns {"result": "recorded" | "already_opted_in", "phone_last4", "event_id"}. Raises AdminConsentError for a
     refused request; database errors (and ConsentWriteError) propagate - nothing is reported as saved unless it was."""

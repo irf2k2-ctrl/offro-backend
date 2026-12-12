@@ -10,7 +10,7 @@ switch (see services/wa_campaign_manager.py for the full gate order).
     GET    /campaigns                       view     list (status filter, paging)
     GET    /campaigns/{id}                  view     detail
     PATCH  /campaigns/{id}                  edit     edit a DRAFT: name, description, template, header_media, audience
-    DELETE /campaigns/{id}                  delete   delete a draft / cancelled campaign
+    DELETE /campaigns/{id}                  delete   permanently delete a draft / ready / completed / cancelled campaign
     POST   /campaigns/{id}/preview          view     render the template for a sample recipient
     POST   /campaigns/{id}/audience-preview view     recipients + eligibility counts for the selected audience (live)
     POST   /campaigns/{id}/validate         edit     draft -> ready; freezes the recipient snapshot
@@ -166,17 +166,20 @@ async def delete_campaign(campaign_id: str, user: dict = Depends(require_permiss
     c = _load(campaign_id)
     admin = audit.admin_ref(user)
     try:
-        audit.record("campaign.delete", admin, outcome="attempt", campaign_id=c["_id"], strict=True, details={"name": c["name"]})
+        audit.record("campaign.delete", admin, outcome="attempt", campaign_id=c["_id"], strict=True,
+                     details={"name": c["name"], "status": c["status"]})
     except audit.AuditWriteError:
         raise HTTPException(503, "Could not write the audit entry - nothing was deleted")
     try:
-        M.delete(c)
+        removed = M.delete(c)
     except M.CampaignError as e:
         raise _fail(e)
     except Exception as e:
         raise _unavailable(e, "delete")
-    audit.record("campaign.delete", admin, outcome="deleted", campaign_id=c["_id"])
-    return {"ok": True}
+    # the audit entry stays after the campaign is gone: id, name, previous status, admin (and the time `at`) and what was removed
+    audit.record("campaign.delete", admin, outcome="deleted", campaign_id=c["_id"],
+                 details={"name": c["name"], "status": c["status"], "removed": removed})
+    return {"ok": True, "removed": removed}
 
 
 @router.post("/{campaign_id}/preview")

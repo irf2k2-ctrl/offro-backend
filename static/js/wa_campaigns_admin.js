@@ -13,6 +13,8 @@
   var EV = { opt_in: 'START (opted in)', opt_out: 'STOP (opted out)', admin_opt_in: 'Admin-recorded consent', registration_opt_in: 'Registration consent (WhatsApp)' };
   var cs = { page: 1, pages: 1, status: '', last4: '', seq: 0, sources: null, ev: { page: 1, pages: 1, event: '', last4: '', seq: 0 } };
   var as = { entries: [], action: '', campaign: '', seq: 0, more: false };
+  // Bulk Record Consent state. Numbers are masked; `ref` (position in the stored list) is all the browser sends back.
+  var bk = { lists: [], id: '', name: '', total: 0, items: [], picked: {}, seq: 0, result: null };
 
   function msg(el, text, kind) { if (el) { el.textContent = text || ''; el.className = 'wac-msg' + (kind === 'error' ? ' is-error' : ''); } }
   function last4ok(v) { return v === '' || /^\d{4}$/.test(v); }
@@ -40,6 +42,10 @@
         '<div class="wac-field"><label class="form-label" for="wac_c_note">Note (optional)</label><input id="wac_c_note" class="form-control" maxlength="500"></div>' +
         '<label class="wac-check"><input type="checkbox" id="wac_c_att"> <span>I confirm this evidence exists, is genuine, and shows the customer agreed to receive WhatsApp marketing messages from OffrO.</span></label>' +
         '<div id="wac_c_msg" class="wac-msg" role="status"></div><div class="wac-actions"><button type="submit" class="btn-p" id="wac_c_go">Record consent</button></div></form></div>' : '') +
+      (K.can('approve') ? '<div class="wac-panel" id="wac_b_panel"><div class="wac-panel-title">Bulk Record Consent</div>' +
+        '<div class="wac-hint" style="margin-bottom:8px">Record consent you hold evidence for, for several contacts of one imported list. Being in a list never gives consent. A number that has sent STOP is always skipped, and a number that already has consent is left unchanged.</div>' +
+        '<div class="wac-field"><label class="form-label" for="wac_b_list">1. Imported list</label><select id="wac_b_list" class="form-select" data-change="bk-list"><option value="">Loading lists...</option></select></div>' +
+        '<div id="wac_b_contacts"></div><div id="wac_b_form"></div><div id="wac_b_result"></div></div>' : '') +
       '<div class="wac-panel"><div class="wac-panel-title">Consent status</div><div class="wac-toolbar"><select class="form-select" data-change="con-filter" data-key="status"><option value="">Any status</option><option value="opted_in">Opted in</option><option value="opted_out">Opted out (STOP)</option></select>' +
       '<input class="form-control" inputmode="numeric" maxlength="4" placeholder="Last 4 digits" data-input="con-filter" data-key="last4" autocomplete="off" style="width:140px"><button type="button" class="btn-o" data-act="con-reload">Refresh</button></div>' +
       '<div class="table-wrap"><table class="wac-table" style="min-width:760px"><thead><tr><th>Number</th><th>Status</th><th>Opted in</th><th>Opted out</th><th>Source / evidence</th><th>Updated</th></tr></thead><tbody id="wac_c_rows"></tbody></table></div>' +
@@ -48,6 +54,69 @@
       '<input class="form-control" inputmode="numeric" maxlength="4" placeholder="Last 4 digits" data-input="ev-filter" data-key="last4" autocomplete="off" style="width:140px"></div>' +
       '<div class="table-wrap"><table class="wac-table" style="min-width:700px"><thead><tr><th>When</th><th>Number</th><th>Event</th><th>Source / evidence</th></tr></thead><tbody id="wac_e_rows"></tbody></table></div>' +
       '<div class="wac-pager"><span id="wac_e_count" class="wac-muted"></span><div><button type="button" class="btn-o" data-act="ev-prev">&larr; Prev</button> <button type="button" class="btn-o" data-act="ev-next">Next &rarr;</button></div></div></div>');
+  }
+
+  // ═════════════ Bulk Record Consent ═════════════
+  function bkEligible(i) { return i.consent !== 'opted_out' && i.consent !== 'opted_in'; }
+  function bkPickedRefs() { return bk.items.filter(function (i) { return bk.picked[i.ref]; }).map(function (i) { return i.ref; }); }
+  function bkCount() { var n = bkPickedRefs().length, el = $('wac_b_n'); if (el) el.textContent = n + ' selected'; }
+  function bkStatusText(c) { return c === 'opted_out' ? 'Opted out (STOP) - will be skipped' : (c === 'opted_in' ? 'Already opted in - left unchanged' : 'No consent on record'); }
+
+  async function bkLoadLists() {
+    var sel = $('wac_b_list'); if (!sel) return;
+    try {
+      bk.lists = (await api('/audience/imports')).items || [];
+      setHtml(sel, '<option value="">Choose a list...</option>' + bk.lists.map(function (i) {
+        var nm = i.name || i.filename || (i.kind === 'manual' ? 'Manual list' : 'Import');
+        return h`<option value="${i.import_id}">${nm} - ${(i.counts && i.counts.valid) || 0} contacts</option>`;
+      }).join(''));
+    } catch (e) { setHtml(sel, h`<option value="">${e.message}</option>`); }
+  }
+
+  function bkDrawContacts() {
+    var host = $('wac_b_contacts');
+    if (!bk.id) { setHtml(host, ''); setHtml($('wac_b_form'), ''); return; }
+    setHtml(host,
+      '<div class="wac-toolbar"><span><b>2. Contacts</b> <span class="wac-muted">(' + bk.total + ' in the list)</span></span>' +
+      '<button type="button" class="btn-o" data-act="bk-all">Select all</button><button type="button" class="btn-o" data-act="bk-none">Deselect all</button>' +
+      '<span id="wac_b_n" class="wac-muted"></span></div>' +
+      '<div class="table-wrap" style="max-height:280px;overflow:auto"><table class="wac-table" style="min-width:460px"><thead><tr><th style="width:36px"></th><th>Number</th><th>Name</th><th>Consent status</th></tr></thead><tbody>' +
+      (bk.items.length ? bk.items.map(function (i) {
+        return h`<tr><td><input type="checkbox" data-change="bk-pick" data-ref="${i.ref}" aria-label="Select contact ${i.phone_masked}"${raw(bkEligible(i) ? '' : ' disabled')}${raw(bk.picked[i.ref] ? ' checked' : '')}></td>` +
+               h`<td>${i.phone_masked}</td><td>${i.name || '—'}</td><td>${bkStatusText(i.consent)}</td></tr>`;
+      }).join('') : '<tr><td colspan="4" class="wac-empty">This list has no valid numbers.</td></tr>') + '</tbody></table></div>' +
+      (bk.items.length < bk.total ? '<div class="wac-hint">Showing the first ' + bk.items.length + ' of ' + bk.total + ' contacts. <button type="button" class="btn-o" data-act="bk-more">Load more</button></div>' : ''));
+    bkCount();
+    var srcs = cs.sources || Object.keys(SRC);
+    if (!$('wac_b_src')) setHtml($('wac_b_form'),
+      '<div class="wac-note" style="margin-top:10px"><b>3. Consent information</b> - the same evidence rules as recording one number.</div><div class="wac-grid2">' +
+      '<div class="wac-field"><label class="form-label" for="wac_b_src">How consent was given</label><select id="wac_b_src" class="form-select"><option value="">Choose...</option>' +
+        srcs.map(function (s) { return h`<option value="${s}">${SRC[s] || s}</option>`; }).join('') + '</select></div>' +
+      '<div class="wac-field"><label class="form-label" for="wac_b_ref">Evidence reference</label><input id="wac_b_ref" class="form-control" maxlength="300" placeholder="Form no., document or message reference (6+ characters)"></div>' +
+      '<div class="wac-field"><label class="form-label" for="wac_b_when">Consent given on (IST)</label><input id="wac_b_when" class="form-control" type="datetime-local"></div>' +
+      '<div class="wac-field"><label class="form-label" for="wac_b_note">Note (optional)</label><input id="wac_b_note" class="form-control" maxlength="500"></div></div>' +
+      '<div id="wac_b_msg" class="wac-msg" role="status"></div><div class="wac-actions"><button type="button" class="btn-p" id="wac_b_go" data-act="bk-review">Review and record consent</button></div>');
+  }
+
+  async function bkLoadContacts(more) {
+    var seq = ++bk.seq, host = $('wac_b_contacts');
+    if (!more) { bk.items = []; bk.picked = {}; setHtml(host, '<div class="wac-hint"><i class="fas fa-spinner fa-spin"></i> Loading contacts...</div>'); }
+    try {
+      var d = await api('/audience/imports/' + encodeURIComponent(bk.id) + '/contacts?offset=' + bk.items.length + '&limit=500');
+      if (seq !== bk.seq) return;
+      bk.total = d.total; bk.name = d.name || bk.name; bk.items = bk.items.concat(d.items || []);
+      bkDrawContacts();
+    } catch (e) { if (seq === bk.seq) setHtml(host, h`<div class="wac-note bad">${e.message}</div>`); }
+  }
+
+  function bkResult(r) {
+    return '<div class="wac-note ok" style="margin-top:10px"><b>Bulk consent finished</b> for "' + K.esc(r.list_name || bk.name || 'list') + '" (' + r.selected + ' selected)</div>' +
+      '<div class="table-wrap"><table class="wac-table" style="min-width:360px"><tbody>' +
+      '<tr><td>Successfully recorded</td><td><b>' + r.recorded + '</b></td></tr>' +
+      '<tr><td>Already opted in (unchanged)</td><td><b>' + r.already_opted_in + '</b></td></tr>' +
+      '<tr><td>Skipped' + (r.skipped_reasons && r.skipped_reasons.opted_out ? ' (' + r.skipped_reasons.opted_out + ' opted out with STOP)' : '') + '</td><td><b>' + r.skipped + '</b></td></tr>' +
+      '<tr><td>Failed</td><td><b>' + r.failed + '</b></td></tr></tbody></table></div>' +
+      (r.failed ? '<div class="wac-hint">Failed contacts were not recorded as consented. You can submit them again.</div>' : '');
   }
 
   async function loadConsents() {
@@ -83,8 +152,45 @@
     } catch (e) { if (seq === f.seq) setHtml(tb, h`<tr><td colspan="4" class="wac-cell-state is-error">${e.message}</td></tr>`); }
   }
 
+  H_BULK = {
+    'bk-list': async function (el) {
+      bk.id = el.value; bk.result = null; setHtml($('wac_b_result'), ''); setHtml($('wac_b_form'), '');
+      var l = bk.lists.filter(function (i) { return i.import_id === bk.id; })[0];
+      bk.name = l ? (l.name || l.filename || 'Manual list') : '';
+      if (bk.id) await bkLoadContacts(false); else bkDrawContacts();
+    },
+    'bk-pick': function (el) { bk.picked[el.getAttribute('data-ref')] = el.checked; bkCount(); },
+    'bk-all': function () { bk.items.forEach(function (i) { if (bkEligible(i)) bk.picked[i.ref] = true; }); bkDrawContacts(); },
+    'bk-none': function () { bk.picked = {}; bkDrawContacts(); },
+    'bk-more': function () { bkLoadContacts(true); },
+    'bk-review': async function (el) {
+      var m = $('wac_b_msg'), refs = bkPickedRefs(), src = $('wac_b_src').value, ref = ($('wac_b_ref').value || '').trim(), when = $('wac_b_when').value;
+      if (!bk.id) { msg(m, 'Choose an imported list first.', 'error'); return; }
+      if (!refs.length) { msg(m, 'Select at least one contact.', 'error'); return; }
+      if (refs.length > 2000) { msg(m, 'Select at most 2000 contacts at a time.', 'error'); return; }
+      if (!src || ref.length < 6 || !when) { msg(m, 'Fill in how consent was given, an evidence reference (6+ characters) and the date.', 'error'); return; }
+      msg(m, '');
+      var ok = await K.confirm({ title: 'Record consent for ' + refs.length + ' contact' + (refs.length === 1 ? '' : 's') + '?', confirmLabel: 'Record consent', danger: true,
+        checkbox: 'I confirm that genuine consent evidence exists for EVERY selected recipient and that it shows they agreed to receive WhatsApp marketing messages from OffrO.',
+        bodyHtml: h`<div class="table-wrap"><table class="wac-table"><tbody><tr><td>Selected contacts</td><td><b>${refs.length}</b></td></tr><tr><td>List</td><td><b>${bk.name}</b></td></tr>` +
+                  h`<tr><td>Consent method</td><td><b>${SRC[src] || src}</b></td></tr><tr><td>Evidence reference</td><td><b>${ref}</b></td></tr>` +
+                  h`<tr><td>Consent date and time (IST)</td><td><b>${when.replace('T', ' ')}</b></td></tr></tbody></table></div>` +
+                  '<p class="wac-hint">Numbers that have sent STOP are skipped and never changed. Numbers that already have consent are left unchanged. The action is audited under your name.</p>' });
+      if (!ok) return;
+      K.busy(el, async function () {
+        try {
+          var r = await api('/consent/from-list', { method: 'POST', json: { import_id: bk.id, refs: refs, source: src, evidence_ref: ref, consented_at: when + ':00+05:30', attested: true, note: ($('wac_b_note').value || '').trim() } });
+          bk.result = r; setHtml($('wac_b_result'), bkResult(r));
+          K.toast('Bulk consent finished: ' + r.recorded + ' recorded.', 'ok');
+          bk.picked = {}; await bkLoadContacts(false); loadConsents(); loadEvents();
+        } catch (e) { msg(m, (e.status === 409 && /opted out/i.test(e.message)) ? CONSENT_MSG.opted_out : e.message, 'error'); }
+      });
+    }
+  };
+
   var CONSENT_MSG = { opted_out: 'This number has opted out (STOP). Consent recorded by an administrator cannot override that; only the customer\'s own START can.' };
 
+  var H_BULK;
   var timers = {};
   function later(key, fn, ms) { clearTimeout(timers[key]); timers[key] = setTimeout(fn, ms); }
   var H = {
@@ -128,11 +234,12 @@
     }
   };
 
-  function openConsent() { cs.page = 1; cs.status = ''; cs.last4 = ''; cs.ev.page = 1; cs.ev.event = ''; cs.ev.last4 = ''; drawConsent(); loadConsents(); loadEvents(); }
+  Object.keys(H_BULK).forEach(function (k) { H[k] = H_BULK[k]; });
+  function openConsent() { bk.id = ''; bk.items = []; bk.picked = {}; bk.result = null; cs.page = 1; cs.status = ''; cs.last4 = ''; cs.ev.page = 1; cs.ev.event = ''; cs.ev.last4 = ''; drawConsent(); bkLoadLists(); loadConsents(); loadEvents(); }
 
   // ═════════════ Audit ═════════════
   var ACTIONS = ['campaign.create', 'campaign.update', 'campaign.validate', 'campaign.schedule', 'campaign.unschedule', 'campaign.cancel', 'campaign.test_send', 'campaign.run_config', 'campaign.media_upload',
-                 'sending.enable', 'sending.disable', 'consent.admin_record', 'templates.sync', 'template.campaign_enable'];
+                 'sending.enable', 'sending.disable', 'consent.admin_record', 'consent.admin_bulk_record', 'audience.import_rename', 'campaign.delete', 'templates.sync', 'template.campaign_enable'];
 
   function drawAudit() {
     setHtml($('wac_pane_audit'),

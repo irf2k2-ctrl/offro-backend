@@ -716,6 +716,7 @@ def test_server_registers_the_router_and_startup_index_creation():
     assert all(p.startswith(("/admin/whatsapp-campaigns/audience/", "/admin/whatsapp-campaigns/templates",
                              "/admin/whatsapp-campaigns/campaigns", "/admin/whatsapp-campaigns/worker",
                                  "/admin/whatsapp-campaigns/consents", "/admin/whatsapp-campaigns/consent-events",
+                                     "/admin/whatsapp-campaigns/consent/from-list",
                                  "/admin/whatsapp-campaigns/media/"))     # 2E: worker status; 2G: consent listing + header media upload
                for p in mine - foundation)
     src = open("server.py", encoding="utf-8").read()

@@ -545,7 +545,8 @@ def test_audience_routes_are_namespaced_and_read_or_store_only():
     paths = {(m, r.path) for r in RA.router.routes for m in r.methods}
     assert paths == {("GET", "/audience/filters"), ("GET", "/audience/merchants"), ("POST", "/audience/imports"),
                      ("POST", "/audience/imports/csv"), ("GET", "/audience/imports"), ("GET", "/audience/imports/{import_id}"),
-                     ("DELETE", "/audience/imports/{import_id}"), ("POST", "/audience/preview")}
+                     ("DELETE", "/audience/imports/{import_id}"), ("POST", "/audience/preview"),
+                     ("PATCH", "/audience/imports/{import_id}"), ("GET", "/audience/imports/{import_id}/contacts")}
     # (Phase 2D adds /campaigns/{id}/audience-preview, which is asserted in test_wa_campaign_lifecycle.py)
     full = {r.path for r in app.routes if "audience" in r.path and "/campaigns/" not in r.path}
     assert full and all(p.startswith("/admin/whatsapp-campaigns/audience/") for p in full)

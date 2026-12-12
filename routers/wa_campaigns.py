@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from routers import (wa_campaign_audience, wa_campaign_lifecycle, wa_campaign_media, wa_campaign_recipient_details, wa_campaign_run,
                      wa_campaign_templates, wa_consent_admin)
 from routers.dashboard_auth import require_permission
+from services import wa_audience as AU
 from services import wa_campaign_audit as audit
 from services import wa_campaign_settings as settings
 from services import wa_consent as consent
@@ -130,6 +131,93 @@ async def record_consent(request: Request, user: dict = Depends(require_permissi
         raise HTTPException(503, "Consent could not be saved - nothing was recorded as consented")
     audit.record("consent.admin_record", admin, outcome=res["result"], target=target)
     return {"ok": True, "result": res["result"], "phone_last4": res["phone_last4"]}
+
+
+MAX_BULK_CONSENT = 2000
+
+
+@router.post("/consent/from-list")
+async def record_consent_from_list(request: Request, user: dict = Depends(require_permission(MODULE, "approve"))):
+    """Bulk Record Consent for numbers of ONE imported list. Body: {import_id, refs: [int] | select_all: true, source, evidence_ref,
+    consented_at, attested: true, note?}. Numbers are resolved on the server from the stored import (never sent by the browser).
+    Every contact goes through the SAME rules as the single recording (consent.record_admin_consent): an opted-out (STOP) number is
+    SKIPPED and never changed, a number that is already opted in is left untouched (no new row), invalid evidence refuses the whole
+    request before anything is written. Being in a list never creates consent. Audited before it is applied."""
+    body = await _json_object(request)
+    admin = audit.admin_ref(user)
+    import_id = body.get("import_id")
+    doc = AU.get_import(import_id) if isinstance(import_id, str) else None
+    if not doc:
+        raise HTTPException(404, "Import not found")
+    recs = doc.get("recipients", [])
+    if body.get("select_all") is True:
+        refs = list(range(len(recs)))
+    else:
+        refs = body.get("refs")
+        if not isinstance(refs, list) or not refs or not all(isinstance(r, int) and not isinstance(r, bool) for r in refs):
+            raise HTTPException(400, "Select at least one contact.")
+        if any(r < 0 or r >= len(recs) for r in refs):
+            raise HTTPException(400, "A selected contact is not part of this list.")
+        refs = sorted(set(refs))
+    if not refs:
+        raise HTTPException(400, "Select at least one contact.")
+    if len(refs) > MAX_BULK_CONSENT:
+        raise HTTPException(400, "At most %d contacts can be recorded at once." % MAX_BULK_CONSENT)
+    # Fail the whole request (nothing written) if the shared evidence is invalid - same validators as the single recording.
+    try:
+        consent.validate_admin_consent_fields(body.get("source"), body.get("evidence_ref"), body.get("consented_at"),
+                                              body.get("attested"), admin)
+    except consent.AdminConsentError as e:
+        status, msg = _CONSENT_ERRORS.get(e.code, (400, "Consent could not be recorded"))
+        raise HTTPException(status, msg)
+    list_name = doc.get("name") or doc.get("filename") or "Manual list"
+    details = {"import_id": import_id, "list_name": list_name, "selected": len(refs), "source": body.get("source"),
+               "evidence_ref": body.get("evidence_ref"), "consented_at": body.get("consented_at"), "bulk": True}
+    try:
+        audit.record("consent.admin_bulk_record", admin, outcome="attempt", details=details, strict=True)
+    except audit.AuditWriteError:
+        raise HTTPException(503, "Could not write the audit entry - consent was NOT recorded")
+
+    summary = {"recorded": 0, "already_opted_in": 0, "skipped": 0, "failed": 0}
+    skipped = {}
+    for ref in refs:
+        phone = recs[ref]["phone"]
+        target = audit.phone_ref(phone)
+        try:
+            current = consent.consent_status(phone)                    # raises on a database error: fail closed
+            if current == "opted_out":
+                summary["skipped"] += 1
+                skipped["opted_out"] = skipped.get("opted_out", 0) + 1
+                audit.record("consent.admin_record", admin, outcome="refused:opted_out", target=target, details={"bulk": True})
+                continue
+            if current == "opted_in":
+                summary["already_opted_in"] += 1                        # never a second consent row for valid consent
+                continue
+            res = consent.record_admin_consent(phone, body.get("source"), body.get("evidence_ref"), body.get("consented_at"),
+                                               admin, body.get("attested"), body.get("note", ""))
+        except consent.AdminConsentError as e:
+            if e.code == "opted_out":                                   # a STOP arrived meanwhile: it wins
+                summary["skipped"] += 1
+                skipped["opted_out"] = skipped.get("opted_out", 0) + 1
+            elif e.code == "invalid_phone":
+                summary["skipped"] += 1
+                skipped["invalid_number"] = skipped.get("invalid_number", 0) + 1
+            else:
+                summary["failed"] += 1
+            audit.record("consent.admin_record", admin, outcome="refused:" + e.code, target=target, details={"bulk": True})
+            continue
+        except Exception as e:
+            logger.error("[WA-Campaign] bulk consent write failed (%s)", exc_summary(e))
+            summary["failed"] += 1
+            audit.record("consent.admin_record", admin, outcome="failed", target=target, details={"bulk": True})
+            continue
+        if res["result"] == "recorded":
+            summary["recorded"] += 1
+        else:
+            summary["already_opted_in"] += 1
+        audit.record("consent.admin_record", admin, outcome=res["result"], target=target, details={"bulk": True})
+    audit.record("consent.admin_bulk_record", admin, outcome="completed", details={**details, **summary, "skipped_reasons": skipped})
+    return {"ok": True, "selected": len(refs), "list_name": list_name, **summary, "skipped_reasons": skipped}
 
 
 @router.post("/eligibility")

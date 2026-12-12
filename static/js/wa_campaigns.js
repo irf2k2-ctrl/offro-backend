@@ -231,11 +231,12 @@
     var tpl = t && t.name ? h`<code>${t.name}</code> <span class="wac-muted">${t.language || ''}</span>` : '<span class="wac-muted">Not chosen</span>';
     return h`<tr><td><button type="button" class="wac-link wac-name" data-act="open-campaign" data-id="${c.id}">${c.name || 'Untitled'}</button></td><td>${raw(badge(c.status))}</td><td>${raw(tpl)}</td>` +
            h`<td style="text-align:right">${num(c.eligible)}</td><td>${fmtDateTime(c.send_at)}</td><td>${c.created_by || '—'}</td>` +
-           h`<td>${fmtDateTime(c.updated_at)}</td></tr>`;
+           h`<td>${fmtDateTime(c.updated_at)}</td>` +
+           h`<td>${raw(can('delete') ? h`<button type="button" class="btn-d" data-act="camp-delete" data-id="${c.id}" data-name="${c.name || 'Untitled'}" data-status="${c.status}">Delete</button>` : '')}</td></tr>`;
   }
 
   function listState(text, isError, retry) {
-    return h`<tr><td colspan="7" class="wac-cell-state ${isError ? 'is-error' : ''}">${text}` +
+    return h`<tr><td colspan="8" class="wac-cell-state ${isError ? 'is-error' : ''}">${text}` +
            (retry ? '<button type="button" class="btn-o" data-act="retry-list">Retry</button>' : '') + '</td></tr>';
   }
 
@@ -249,7 +250,7 @@
     var seq = ++st.listSeq;
     $('wac_list_msg').textContent = '';
     $('wac_list_msg').className = 'wac-msg';
-    setHtml($('wac_list'), '<tr><td colspan="7" class="wac-cell-state"><i class="fas fa-spinner fa-spin"></i> Loading campaigns...</td></tr>');
+    setHtml($('wac_list'), '<tr><td colspan="8" class="wac-cell-state"><i class="fas fa-spinner fa-spin"></i> Loading campaigns...</td></tr>');
     var q = '/campaigns?page=' + st.page + '&page_size=' + PAGE_SIZE + (st.status ? '&status=' + encodeURIComponent(st.status) : '');
     var data;
     try {
@@ -284,7 +285,8 @@
   }
 
   var dlg = null;
-  // Explicit confirmation. opts: {title, bodyHtml (trusted), confirmLabel, danger, checkbox (label text), type (exact text to type)}.
+  // Explicit confirmation. opts: {title, bodyHtml (trusted), confirmLabel, danger, checkbox (label text), type (exact text to type),
+  //   input: {label, value, maxlength} (a required text field; the dialog then resolves with the entered text instead of true)}.
   // Resolves true only when the admin presses the confirm button with every requirement satisfied; Cancel / Escape / backdrop resolve false.
   function confirmDialog(opts) {
     return new Promise(function (resolve) {
@@ -293,19 +295,20 @@
       root.className = 'modal-overlay open wac-dialog';
       root.setAttribute('role', 'dialog');
       root.setAttribute('aria-modal', 'true');
-      var needs = (opts.checkbox ? 1 : 0) + (opts.type ? 1 : 0);
+      var needs = (opts.checkbox ? 1 : 0) + (opts.type ? 1 : 0) + (opts.input ? 1 : 0);
       setHtml(root, h`<div class="modal-box"><div class="modal-header"><div class="modal-title">${opts.title}</div></div>` +
         h`<div class="modal-body">${raw(opts.bodyHtml || '')}` +
         (opts.checkbox ? h`<label class="wac-check"><input type="checkbox" id="wac_dlg_ck"> <span>${opts.checkbox}</span></label>` : '') +
+        (opts.input ? h`<div class="wac-field"><label class="form-label" for="wac_dlg_input">${opts.input.label}</label><input type="text" id="wac_dlg_input" class="form-control" autocomplete="off" maxlength="${opts.input.maxlength || 80}" value="${opts.input.value || ''}"></div>` : '') +
         (opts.type ? h`<div class="wac-typebox"><label class="form-label" for="wac_dlg_type">Type <b>${opts.type}</b> to confirm</label>` +
                      h`<input type="text" id="wac_dlg_type" class="form-control" autocomplete="off" inputmode="numeric"></div>` : '') +
         h`</div><div class="modal-footer"><button type="button" class="btn-o" id="wac_dlg_no">Cancel</button>` +
         h`<button type="button" class="${opts.danger ? 'btn-d' : 'btn-p'}" id="wac_dlg_yes"${raw(needs ? ' disabled' : '')}>${opts.confirmLabel || 'Confirm'}</button></div></div>`);
       document.body.appendChild(root);
       var yes = root.querySelector('#wac_dlg_yes'), no = root.querySelector('#wac_dlg_no');
-      var ck = root.querySelector('#wac_dlg_ck'), ty = root.querySelector('#wac_dlg_type');
+      var ck = root.querySelector('#wac_dlg_ck'), ty = root.querySelector('#wac_dlg_type'), inp = root.querySelector('#wac_dlg_input');
       function ready() {
-        yes.disabled = !((!ck || ck.checked) && (!ty || ty.value.trim() === String(opts.type)));
+        yes.disabled = !((!ck || ck.checked) && (!ty || ty.value.trim() === String(opts.type)) && (!inp || inp.value.trim() !== ''));
       }
       function finish(v) {
         document.removeEventListener('keydown', onKey, true);
@@ -316,12 +319,13 @@
       function onKey(e) { if (e.key === 'Escape') { e.stopPropagation(); finish(false); } }
       if (ck) ck.addEventListener('change', ready);
       if (ty) ty.addEventListener('input', ready);
-      yes.addEventListener('click', function () { if (!yes.disabled) finish(true); });
+      if (inp) { inp.addEventListener('input', ready); ready(); }
+      yes.addEventListener('click', function () { if (!yes.disabled) finish(inp ? inp.value.trim() : true); });
       no.addEventListener('click', function () { finish(false); });
       root.addEventListener('mousedown', function (e) { if (e.target === root) finish(false); });
       document.addEventListener('keydown', onKey, true);
       dlg = { finish: finish };
-      no.focus();                                                  // the safe choice has focus, never the confirm button
+      if (inp) inp.focus(); else no.focus();                       // the safe choice has focus, never the confirm button (a text field has it when one is asked for)
     });
   }
 
@@ -397,6 +401,25 @@
   handlers['retry-list'] = function () { loadList(); };
   handlers['sending-on'] = function (el) { setSending(el, true); };
   handlers['sending-off'] = function (el) { setSending(el, false); };
+  // Permanent delete of one campaign (any status except scheduled / running / paused, which must be cancelled first). The server enforces
+  // the same rules and the permission; this only asks first and refreshes the list.
+  handlers['camp-delete'] = async function (el) {
+    var name = el.getAttribute('data-name') || 'this campaign', status = el.getAttribute('data-status'), id = el.getAttribute('data-id');
+    if (status === 'scheduled' || status === 'running' || status === 'paused') {
+      toast('A ' + status + ' campaign must be cancelled before it can be deleted. Open it and use Cancel first.', 'error');
+      return;
+    }
+    var ok = await confirmDialog({ title: 'Permanently delete this campaign?', confirmLabel: 'Delete permanently', danger: true,
+      bodyHtml: h`<p><b>${name}</b> (${status}) will be <b>permanently deleted</b> together with its recipient and delivery records. This cannot be undone.</p>` +
+                '<p class="wac-muted">Templates, imported lists, consent and STOP records are not affected. An audit entry of the deletion is kept.</p>',
+      checkbox: 'I understand this deletion is permanent.' });
+    if (!ok) return;
+    busy(el, async function () {
+      try { await api('/campaigns/' + encodeURIComponent(id), { method: 'DELETE' }); toast('Campaign "' + name + '" deleted.', 'ok'); }
+      catch (e) { toast(e.message || 'The campaign could not be deleted.', 'error'); }
+      loadList();
+    });
+  };
   handlers['open-campaign'] = function (el) { if (modules.editor) modules.editor.openCampaign(el.getAttribute('data-id')); };
   handlers['new-campaign'] = function (el) { if (modules.editor) modules.editor.newCampaign(el); };
 

@@ -286,13 +286,30 @@ def drop_snapshot(campaign_oid) -> int:
     return _db()[RECIPIENTS].delete_many({"campaign_id": str(campaign_oid)}).deleted_count
 
 
-def delete(doc) -> None:
-    if doc["status"] not in (DRAFT, CANCELLED):
-        raise CampaignError("not_deletable", 409, "Only a draft or cancelled campaign can be deleted.")
+DELETABLE = (DRAFT, READY, COMPLETED, CANCELLED)
+
+
+def delete(doc) -> dict:
+    """Permanently delete one campaign and ONLY its campaign-specific data (recipient snapshot / delivery records, test-send
+    records and locks). Shared templates, imported lists, consent and STOP history and the audit trail are never touched.
+
+    Allowed: draft, ready, completed, cancelled. Scheduled / running / paused campaigns must be cancelled first (cancelling
+    stops the worker for good). Race safety: the campaign document is removed FIRST by a conditional delete (status + version),
+    so nothing can start or schedule it afterwards (the worker only ever leases `running` campaigns and recipients are claimed
+    by campaign id); a recipient that is mid-send blocks the delete instead of being pulled out from under the worker."""
+    if doc["status"] not in DELETABLE:
+        raise CampaignError("not_deletable", 409,
+                            "A %s campaign cannot be deleted. Cancel it first, then delete it." % doc["status"])
+    cid = str(doc["_id"])
+    if _db()[RECIPIENTS].count_documents({"campaign_id": cid, "state": "sending"}, limit=1):
+        raise CampaignError("in_flight", 409, "Messages for this campaign are still being processed. Try again in a minute.")
     res = _db()[CAMPAIGNS].delete_one({"_id": doc["_id"], "status": doc["status"], "version": doc["version"]})
     if res.deleted_count != 1:
         raise CampaignError("conflict", 409, "The campaign was changed by someone else. Reload and try again.")
-    drop_snapshot(doc["_id"])
+    removed = {"recipients": drop_snapshot(doc["_id"])}
+    removed["test_sends"] = _db()[TEST_SENDS].delete_many({"campaign_id": cid}).deleted_count
+    removed["test_locks"] = _db()[TEST_LOCKS].delete_many({"campaign_id": cid}).deleted_count
+    return removed
 
 
 # ── template readiness ──────────────────────────────────────────────────────────────────────────

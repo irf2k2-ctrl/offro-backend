@@ -73,7 +73,7 @@
     setHtml($('wac_detail'),
       '<div class="wac-back"><button type="button" class="wac-link" data-act="ed-back">&larr; All campaigns</button></div>' +
       '<div class="wac-detail-head"><h2>' + h`${c.name || 'Untitled'}` + '</h2><div>' + K.badge(c.status) + h` <span class="wac-muted">version ${c.version}</span>` +
-      ((c.status === 'draft' || c.status === 'cancelled') && K.can('delete') ? ' <button type="button" class="btn-d" data-act="ed-delete">Delete</button>' : '') + '</div></div>' +
+      ((c.status === 'draft' || c.status === 'ready' || c.status === 'completed' || c.status === 'cancelled') && K.can('delete') ? ' <button type="button" class="btn-d" data-act="ed-delete">Delete</button>' : '') + '</div></div>' +
       (c.status !== 'draft' ? h`<div class="wac-note">${closed ? 'This campaign is ' + c.status + ' and can no longer be changed.' : 'Only drafts can be edited. ' + (c.status === 'ready' ? 'Use "Revert to draft" in Review & schedule to edit.' : 'Unschedule or cancel it first in Review & schedule.')}</div>` : '') +
       '<div class="wac-subtabs" role="tablist">' + SUBS.map(function (s) {
         return h`<button type="button" role="tab" class="wac-chip ${E.sub === s[0] ? 'active' : ''}" aria-selected="${E.sub === s[0]}" data-act="ed-sub" data-sub="${s[0]}">${s[1]}</button>`;
@@ -423,7 +423,7 @@
       });
     },
     'ed-delete': async function (el) {
-      var ok = await K.confirm({ title: 'Delete this campaign?', confirmLabel: 'Delete campaign', danger: true, bodyHtml: h`<p><b>${E.c.name}</b> will be permanently deleted. This cannot be undone.</p>` });
+      var ok = await K.confirm({ title: 'Delete this campaign?', confirmLabel: 'Delete campaign', danger: true, bodyHtml: h`<p><b>${E.c.name}</b> will be permanently deleted together with its recipient and delivery records. This cannot be undone.</p>`, checkbox: 'I understand this deletion is permanent.' });
       if (!ok) return;
       K.busy(el, async function () { await api(path(), { method: 'DELETE' }); K.toast('Campaign deleted.', 'ok'); W.showTab('campaigns'); });
     },

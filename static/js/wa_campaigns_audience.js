@@ -112,7 +112,7 @@
     setHtml(el, items.length ? items.map(function (i) {
       var c = i.counts || {};
       return h`<label class="wac-check" style="margin:4px 0"><input type="checkbox" data-change="aud-toggle-import" data-id="${i.import_id}"${raw(p.imports.has(i.import_id) ? ' checked' : '')}${raw(ro)}> ` +
-             h`<span><b>${i.filename || (i.kind === 'manual' ? 'Manual list' : 'Import')}</b> <span class="wac-muted">${K.fmtDateTime(i.created_at)} · ${num(c.valid)} valid, ${num(c.invalid)} rejected, ${num(c.duplicates)} duplicates</span></span></label>`;
+             h`<span><b>${i.name || i.filename || (i.kind === 'manual' ? 'Manual list' : 'Import')}</b> <span class="wac-muted">${K.fmtDateTime(i.created_at)} · ${num(c.valid)} valid, ${num(c.invalid)} rejected, ${num(c.duplicates)} duplicates</span></span></label>`;
     }).join('') : '<div class="wac-hint">No imported lists yet.</div>');
   }
 
@@ -207,7 +207,7 @@
         '<input type="file" id="wac_imp_file" class="form-control" accept=".csv,text/csv"><div class="wac-hint">CSV only, up to 2 MB. A header row with a phone column is expected.</div></div>' +
         (K.can('add') ? '<button type="button" class="btn-p" data-act="imp-csv">Upload CSV</button>' : '') + '</div></div>' +
         '<div id="wac_imp_msg" class="wac-msg" role="status" style="margin-top:10px"></div><div id="wac_imp_result"></div></div>' +
-      '<div class="wac-panel"><div class="wac-panel-title">Imported lists <button type="button" class="btn-o" data-act="imp-reload">Refresh</button></div><div class="table-wrap"><table class="wac-table" style="min-width:680px">' +
+      '<div class="wac-panel"><div class="wac-panel-title">Imported lists <button type="button" class="btn-o" data-act="imp-reload">Refresh</button></div><div class="table-wrap"><table class="wac-table" style="min-width:760px">' +
         '<thead><tr><th>List</th><th>Created</th><th>By</th><th>Valid</th><th>Rejected</th><th>Duplicates</th><th></th></tr></thead><tbody id="wac_imp_rows"></tbody></table></div></div>' +
       '<div id="wac_imp_detail"></div>' +
       '<div class="wac-panel-title" style="margin-top:6px">Browse merchants and preview an audience</div><div id="wac_aud_tab_picker"></div>');
@@ -221,9 +221,10 @@
       if (seq !== tab.importsSeq) return;
       setHtml(tb, items.length ? items.map(function (i) {
         var c = i.counts || {};
-        return h`<tr><td><button type="button" class="wac-link wac-name" data-act="imp-view" data-id="${i.import_id}">${i.filename || (i.kind === 'manual' ? 'Manual list' : 'Import')}</button></td>` +
+        return h`<tr><td><button type="button" class="wac-link wac-name" data-act="imp-view" data-id="${i.import_id}">${i.name || i.filename || (i.kind === 'manual' ? 'Manual list' : 'Import')}</button></td>` +
                h`<td>${K.fmtDateTime(i.created_at)}</td><td>${i.created_by || '—'}</td><td>${num(c.valid)}</td><td>${num(c.invalid)}</td><td>${num(c.duplicates)}</td>` +
-               h`<td>${raw(K.can('delete') ? h`<button type="button" class="btn-d" data-act="imp-delete" data-id="${i.import_id}">Delete</button>` : '')}</td></tr>`;
+               h`<td>${raw((K.can('edit') ? h`<button type="button" class="btn-o" data-act="imp-rename" data-id="${i.import_id}" data-name="${i.name || i.filename || (i.kind === 'manual' ? 'Manual list' : 'Import')}">Rename</button> ` : '') +
+                          (K.can('delete') ? h`<button type="button" class="btn-d" data-act="imp-delete" data-id="${i.import_id}">Delete</button>` : ''))}</td></tr>`;
       }).join('') : '<tr><td colspan="7" class="wac-empty">No imported lists yet.</td></tr>');
     } catch (e) {
       if (seq !== tab.importsSeq) return;
@@ -283,6 +284,18 @@
       }).catch(function (e) { setHtml($('wac_imp_detail'), h`<div class="wac-note bad">${e.message}</div>`); });
     },
     'imp-close': function () { setHtml($('wac_imp_detail'), ''); },
+    // Rename: only the display name changes (the list id, numbers and counts stay), so campaigns that use the list keep working.
+    'imp-rename': async function (el) {
+      var name = await K.confirm({ title: 'Rename imported list', confirmLabel: 'Save name',
+        bodyHtml: '<p>Only the name changes. The numbers and any campaign that uses this list are not affected.</p>',
+        input: { label: 'List name', value: el.getAttribute('data-name') || '', maxlength: 80 } });
+      if (!name) return;
+      K.busy(el, async function () {
+        await api('/audience/imports/' + encodeURIComponent(el.getAttribute('data-id')), { method: 'PATCH', json: { name: name } });
+        K.toast('List renamed to "' + name + '".', 'ok'); loadImportRows();
+        if (tab.picker) tab.picker.refreshImports();
+      });
+    },
     'imp-delete': async function (el) {
       var ok = await K.confirm({ title: 'Delete this imported list?', confirmLabel: 'Delete list', danger: true,
         bodyHtml: '<p>The stored list is removed. Campaigns that already took a recipient snapshot keep their snapshot; drafts that use this list will no longer find it.</p>' });

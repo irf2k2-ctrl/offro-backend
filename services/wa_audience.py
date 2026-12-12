@@ -420,11 +420,41 @@ def import_summary(doc, merchant_idx=None) -> dict:
     merchant_idx = merchant_idx if merchant_idx is not None else _merchant_phone_index()
     registered = sum(1 for r in doc.get("recipients", []) if r["phone"] in merchant_idx)
     return {"import_id": str(doc["_id"]), "kind": doc.get("kind"), "filename": doc.get("filename", ""),
+            "name": doc.get("name", ""),                      # admin-chosen display name ("" = not renamed)
             "created_at": doc["created_at"].isoformat() + "Z" if isinstance(doc.get("created_at"), datetime) else "",
             "created_by": (doc.get("created_by") or {}).get("name", ""),
             "counts": {**doc.get("counts", {}), "registered_merchants": registered},
             "ignored_columns": doc.get("ignored_columns", []),
             "warnings": (["consent_columns_ignored"] if doc.get("ignored_columns") else [])}
+
+
+MAX_LIST_NAME = 80
+
+
+def clean_list_name(value) -> str:
+    """Display name of an imported list: trimmed, single-spaced, 1..80 characters, no control characters."""
+    if not isinstance(value, str):
+        raise AudienceError("invalid_name", "Enter a name for the list.")
+    name = re.sub(r"\s+", " ", value).strip()
+    if not name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise AudienceError("invalid_name", "Enter a name for the list.")
+    if len(name) > MAX_LIST_NAME:
+        raise AudienceError("name_too_long", "The name can have at most %d characters." % MAX_LIST_NAME)
+    return name
+
+
+def rename_import(import_id, name, admin):
+    """Changes ONLY the display name (+ who/when). The _id, the numbers and the counts are untouched, so campaigns that use the
+    list keep working. Returns the updated document, or None if the import does not exist."""
+    doc = get_import(import_id)
+    if not doc:
+        return None
+    clean = clean_list_name(name)
+    now = datetime.utcnow()
+    res = _db()[IMPORTS].update_one({"_id": doc["_id"]}, {"$set": {"name": clean, "renamed_at": now, "renamed_by": admin}})
+    if res.matched_count != 1:
+        return None
+    return _db()[IMPORTS].find_one({"_id": doc["_id"]})
 
 
 def rejected_rows(doc, limit=200) -> list:
