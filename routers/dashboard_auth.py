@@ -50,6 +50,7 @@ ALL_MODULES = [
     "WhatsApp Campaigns",   # dedicated module (Phase 2A): never granted to an existing/seeded role except Super Admin
     "Deals",                # admin view/manage of merchant deals; existing DB roles lack it, so only Super Admin sees it until a role is granted
     "Translations",         # Phase G: view / edit drafts only. Publishing, rollback, languages, packages and the kill switch are Super Admin only (checked in routers/translations_admin.py), never by this matrix
+    "Settings",             # App Version Management (mandatory update policy): never granted to an existing/seeded role except Super Admin
 ]
 
 ALL_ACTIONS = ["view", "add", "edit", "delete", "approve", "export"]

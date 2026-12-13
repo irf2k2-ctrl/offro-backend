@@ -1,4 +1,6 @@
 __pycache__/
-*.pyc
+*.py[cod]
+.venv/
 venv/
 .env
+.pytest_cache/

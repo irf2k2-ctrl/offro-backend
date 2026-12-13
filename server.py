@@ -10,7 +10,7 @@ from routers import autopay
 from routers import share_earn
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
-from routers import admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
+from routers import app_version, admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
 from database import db
 import base64, io, re, html as _html
 from services.security import cors_origins, SecurityMiddleware
@@ -60,6 +60,8 @@ app.include_router(admin_account_edit.router, prefix="/admin")   # Support/Admin
 app.include_router(admin_pending_archive.router, prefix="/admin")   # Payments > Archived Pending Transactions: /admin/payments/archive/* (list + manual delete of ARCHIVED rows only)
 app.include_router(security_audit.router, prefix="/admin")   # READ-ONLY permanent audit trail: GET /admin/security-audit (User Management view)
 app.include_router(admin_pricing.router, prefix="/admin")   # Pricing & Plans module: /admin/pricing-config/* (country-wise prices, tax, reward conversion)
+app.include_router(app_version.public_router)          # mandatory-update policy for the apps: GET /app-version/policy (public, read-only)
+app.include_router(app_version.router, prefix="/admin")   # App Version Management: /admin/app-version
 app.include_router(public_pricing.router)             # read-only country pricing for the apps: /country-pricing/{code}
 app.include_router(translations_public.router)                 # Public read-only translation API (Phase G): /translations/*
 app.include_router(maps.router)

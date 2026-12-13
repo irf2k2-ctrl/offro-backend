@@ -266,6 +266,7 @@ function _secUrl(u) {
       <a href="#" onclick="showSection('about',this)"><i class="fas fa-info-circle fa-fw"></i> About Us</a>
       <a href="#" onclick="showSection('translations',this)"><i class="fas fa-language fa-fw"></i> Translations</a>
       <a href="#" onclick="showSection('default_images',this)"><i class="fas fa-image fa-fw"></i> Default Images</a>
+      <a href="#" onclick="showSection('app_versions',this)"><i class="fas fa-mobile-screen fa-fw"></i> App Version Management</a>
     </div></div>
   </div>
   <div class="nav-group" data-group="admin">
@@ -1857,6 +1858,7 @@ function _secUrl(u) {
 <!-- Translations lives INSIDE .main so it gets the sidebar offset and padding like every other section. -->
 {% include "partials/translations.html" %}
 {% include "partials/pricing_plans.html" %}
+{% include "partials/app_versions.html" %}
 {% include "partials/cities.html" %}
 </div>
 
@@ -2811,6 +2813,7 @@ const RBAC_SECTION_MAP = {
   "WhatsApp Campaigns":["wa_campaigns"],
   "Translations":      ["translations"],
   "Default Images":    ["default_images"],
+  "Settings":          ["app_versions"],
   "User Management":   ["rbac_users","rbac_roles","rbac_logs"],
   "__super_admin_only": ["about","overview","disclaimer"]
 };
@@ -3094,6 +3097,7 @@ function showSection(name, el){
   if(name==="gift_product_requests") loadGiftProductRequests();
   if(name==="categories"){ loadCategories().then(()=>renderCategories()); }
   if(name==="pricing_plans" && window.PricingPlans) PricingPlans.open();
+  if(name==="app_versions" && window.AppVersions) AppVersions.open();
   if(name==="terms") loadTerms();
   if(name==="policies") loadPolicies();
   if(name==="social" && window.SocialLinks) SocialLinks.open();
@@ -10633,7 +10637,7 @@ const RBAC_MODULES = [
   "Payments","Gift Vouchers","Notifications","Categories","Cities","Pricing & GST",
   "Reviews","Discounts","Terms & Conditions","Policies",
   "Social Media","Live Chat","Default Images","User Management","Influencers",
-  "WhatsApp Campaigns","Deals","Translations"
+  "WhatsApp Campaigns","Deals","Translations","Settings"
 ];
 const RBAC_ACTIONS = ["view","add","edit","delete","approve","export"];
 let _rbacSelCities = new Set();      // the City multi-select = the user's assigned_cities ("*" = all cities)
@@ -11014,6 +11018,7 @@ function rbacLogsNext() { rbacLogSkip += rbacLogLimit; rbacLoadLogs(); }
 <script src="/static/js/wa_campaigns_admin.js?v=2g4"></script>
 <script src="/static/js/translations.js?v=h5"></script>
 <script src="/static/js/pricing_plans.js?v=pp4"></script>
+<script src="/static/js/app_versions.js?v=av1"></script>
 <script src="/static/js/cities.js?v=c1"></script>
 <script src="/static/js/disclaimer.js?v=d1"></script>
 <script src="/static/js/social_links.js?v=s1"></script>

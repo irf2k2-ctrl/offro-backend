@@ -1,0 +1,37 @@
+<!-- ═══════════════════════════════════════════════════════════════
+     Settings > App Version Management. Included by admin_dashboard.html. Logic: /static/js/app_versions.js.
+     Talks only to /admin/app-version. There is no optional-update mode: enforcement is on or off, and "on" blocks older app versions.
+     ═══════════════════════════════════════════════════════════════ -->
+<style>
+.av .av-sub{font-size:13px;color:var(--muted,#6b8c7e);margin:-8px 0 14px}
+.av .av-warn{background:#fff7e3;border:1px solid #f0d58a;border-radius:8px;padding:10px 14px;font-size:13px;color:#5b4300;margin-bottom:14px}
+.av .av-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin-bottom:16px}
+.av .av-card{background:#fff;border:1px solid var(--border,#d4e8de);border-radius:12px;padding:18px;box-shadow:0 2px 8px rgba(62,95,85,.06)}
+.av .av-title{font-size:15px;font-weight:700;color:var(--primary,#3E5F55);margin-bottom:2px}
+.av .av-meta{font-size:12px;color:#4b5a55;margin-bottom:12px}
+.av .av-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.av .av-f{margin-bottom:10px}
+.av label{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:var(--muted,#6b8c7e);display:block;margin-bottom:4px}
+.av input[type=text],.av textarea{width:100%;font:inherit;font-size:12.5px;padding:7px 10px;border:1px solid var(--border,#d4e8de);border-radius:8px;background:var(--bg,#f7faf8);color:var(--text,#2c3e35)}
+.av textarea{min-height:64px;resize:vertical}
+.av .av-sw{display:flex;align-items:center;gap:8px;font-size:13px;margin:6px 0 10px}
+.av .av-msg{font-size:12.5px;margin:8px 0;min-height:18px}
+.av .av-msg.err{color:#b42318}.av .av-msg.ok{color:#198754}
+.av .av-confirm{font-size:12.5px;margin:6px 0 10px;display:flex;gap:8px;align-items:flex-start}
+.av table{border-collapse:collapse;width:100%;min-width:640px;font-size:12.5px}
+.av th,.av td{padding:8px 10px;border-bottom:1px solid #eef3f0;text-align:left;vertical-align:top}
+.av th{background:var(--primary,#3E5F55);color:#fff;font-weight:600}
+.av .av-tw{overflow-x:auto;background:#fff;border:1px solid var(--border,#d4e8de);border-radius:12px}
+</style>
+<div id="section-app_versions" class="section av">
+  <div class="page-title"><i class="fas fa-mobile-screen me-2"></i>App Version Management</div>
+  <div class="av-sub">Decide when older OffrO app versions stop working. Android and iOS are separate and saved independently.</div>
+  <div class="av-warn"><i class="fas fa-triangle-exclamation me-1"></i>There are no optional updates. When enforcement is ON, every user on a version below the minimum sees a blocking "Update Required" screen.
+    <b>Only raise the minimum after the new version is live in the store.</b> If this service is ever unreachable, the app keeps working normally.</div>
+  <div id="av_denied" hidden class="av-warn">You do not have permission to view App Version Management. Ask a Super Admin to grant the Settings module to your role.</div>
+  <div id="av_body">
+    <div class="av-grid" id="av_cards"></div>
+    <div style="font-weight:700;margin:6px 0 8px">Change history</div>
+    <div class="av-tw"><table><thead><tr><th>Date (IST)</th><th>Platform</th><th>Administrator</th><th>Minimum version / build</th><th>Enforcement</th></tr></thead><tbody id="av_hist"><tr><td colspan="5">Loading...</td></tr></tbody></table></div>
+  </div>
+</div>
