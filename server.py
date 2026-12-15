@@ -10,7 +10,7 @@ from routers import autopay
 from routers import share_earn
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
-from routers import app_version, admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
+from routers import expiry_reminders as expiry_reminders_router, app_version, admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
 from database import db
 import base64, io, re, html as _html
 from services.security import cors_origins, SecurityMiddleware
@@ -61,7 +61,8 @@ app.include_router(admin_pending_archive.router, prefix="/admin")   # Payments >
 app.include_router(security_audit.router, prefix="/admin")   # READ-ONLY permanent audit trail: GET /admin/security-audit (User Management view)
 app.include_router(admin_pricing.router, prefix="/admin")   # Pricing & Plans module: /admin/pricing-config/* (country-wise prices, tax, reward conversion)
 app.include_router(app_version.public_router)          # mandatory-update policy for the apps: GET /app-version/policy (public, read-only)
-app.include_router(app_version.router, prefix="/admin")   # App Version Management: /admin/app-version
+app.include_router(app_version.router, prefix="/admin")
+app.include_router(expiry_reminders_router.router, prefix="/admin")   # Notifications > Expiry reminders: /admin/expiry-reminders/*   # App Version Management: /admin/app-version
 app.include_router(public_pricing.router)             # read-only country pricing for the apps: /country-pricing/{code}
 app.include_router(translations_public.router)                 # Public read-only translation API (Phase G): /translations/*
 app.include_router(maps.router)
@@ -284,9 +285,17 @@ async def register_fcm_token(request: Request):
         # Save token to the collection where the user was found.
         # Also try to mirror to the other collection (best-effort, no error if miss).
         _coll = "accounts" if db.accounts.find_one({"_id": user["_id"]}) else "users"
+        _set = {"fcm_token": fcm_token, "fcm_updated_at": datetime.datetime.utcnow()}
+        try:                                     # the app's chosen language (used to pick the language of merchant reminders)
+            from services.expiry_reminders import normalise_lang as _nl
+            _lg = _nl(data.get("language"))
+            if _lg:
+                _set["app_language"] = _lg
+        except Exception:
+            pass
         db.accounts.update_one(
             {"_id": user["_id"]},
-            {"$set": {"fcm_token": fcm_token, "fcm_updated_at": datetime.datetime.utcnow()}},
+            {"$set": _set},
         )
         db.users.update_one(
             {"_id": user["_id"]},
@@ -440,6 +449,13 @@ def startup():
         _pend_archive.start_if_enabled()
     except Exception as e:
         print(f"⚠️  pending-transaction archive setup skipped ({type(e).__name__})")
+    # Merchant expiry reminders: indexes always; the background thread starts ONLY when EXPIRY_REMINDERS_ENABLED=1 (off by default).
+    try:
+        from services import expiry_reminders as _expiry_rem
+        _expiry_rem.ensure_indexes_safe()
+        _expiry_rem.start_if_enabled()
+    except Exception as e:
+        print(f"⚠️  expiry reminders setup skipped ({type(e).__name__})")
     # Ensure OTP TTL index for auto-expiry of otp_sessions collection
     try:
         from routers.otp_service import _ensure_otp_indexes

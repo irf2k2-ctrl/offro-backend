@@ -238,6 +238,7 @@ function _secUrl(u) {
       <a href="#" onclick="showSection('social',this)"><i class="fab fa-whatsapp fa-fw"></i> Social Media</a>
       <a href="#" onclick="showSection('wa_campaigns',this)"><i class="fas fa-bullhorn fa-fw" style="color:#25D366"></i> WhatsApp Campaigns</a>
       <a href="#" onclick="showSection('notifications',this)"><i class="fas fa-bell fa-fw"></i> Notifications</a>
+      <a href="#" onclick="showSection('expiry_reminders',this)"><i class="fas fa-hourglass-half fa-fw"></i> Expiry Reminders</a>
     </div></div>
   </div>
   <div class="nav-group" data-group="finance">
@@ -1859,6 +1860,7 @@ function _secUrl(u) {
 {% include "partials/translations.html" %}
 {% include "partials/pricing_plans.html" %}
 {% include "partials/app_versions.html" %}
+{% include "partials/expiry_reminders.html" %}
 {% include "partials/cities.html" %}
 </div>
 
@@ -2799,7 +2801,7 @@ const RBAC_SECTION_MAP = {
   "Popup Campaigns":   ["popup_campaigns"],
   "Payments":          ["merchant_txns"],
   "Gift Vouchers":     ["gift_product_requests"],
-  "Notifications":     ["notifications"],
+  "Notifications":     ["notifications","expiry_reminders"],
   "Categories":        ["categories"],
   "Cities":            ["cities"],
   "Pricing & GST":     ["pricing_plans"],
@@ -3098,6 +3100,7 @@ function showSection(name, el){
   if(name==="categories"){ loadCategories().then(()=>renderCategories()); }
   if(name==="pricing_plans" && window.PricingPlans) PricingPlans.open();
   if(name==="app_versions" && window.AppVersions) AppVersions.open();
+  if(name==="expiry_reminders" && window.ExpiryReminders) ExpiryReminders.open();
   if(name==="terms") loadTerms();
   if(name==="policies") loadPolicies();
   if(name==="social" && window.SocialLinks) SocialLinks.open();
@@ -11019,6 +11022,7 @@ function rbacLogsNext() { rbacLogSkip += rbacLogLimit; rbacLoadLogs(); }
 <script src="/static/js/translations.js?v=h5"></script>
 <script src="/static/js/pricing_plans.js?v=pp4"></script>
 <script src="/static/js/app_versions.js?v=av1"></script>
+<script src="/static/js/expiry_reminders.js?v=er1"></script>
 <script src="/static/js/cities.js?v=c1"></script>
 <script src="/static/js/disclaimer.js?v=d1"></script>
 <script src="/static/js/social_links.js?v=s1"></script>

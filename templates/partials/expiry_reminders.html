@@ -1,0 +1,42 @@
+<!-- Notifications > Expiry Reminders (merchant expiry reminder settings, history, failures). Included by admin_dashboard.html.
+     Logic: /static/js/expiry_reminders.js. Talks only to /admin/expiry-reminders. -->
+<style>
+.er .er-sub{font-size:13px;color:var(--muted,#6b8c7e);margin:-8px 0 14px}
+.er .er-card{background:#fff;border:1px solid var(--border,#d4e8de);border-radius:12px;padding:18px;margin-bottom:16px;box-shadow:0 2px 8px rgba(62,95,85,.06)}
+.er .er-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:10px 0}
+.er label{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:var(--muted,#6b8c7e);display:block;margin-bottom:4px}
+.er input[type=number]{width:100%;font:inherit;font-size:12.5px;padding:7px 10px;border:1px solid var(--border,#d4e8de);border-radius:8px}
+.er .er-sw{display:flex;align-items:center;gap:8px;font-size:13px;margin:6px 0}
+.er .er-msg{font-size:12.5px;min-height:18px;margin:8px 0}.er .er-msg.err{color:#b42318}.er .er-msg.ok{color:#198754}
+.er table{border-collapse:collapse;width:100%;min-width:760px;font-size:12.5px}
+.er th,.er td{padding:8px 10px;border-bottom:1px solid #eef3f0;text-align:left;vertical-align:top}
+.er th{background:var(--primary,#3E5F55);color:#fff;font-weight:600}
+.er .er-tw{overflow-x:auto;background:#fff;border:1px solid var(--border,#d4e8de);border-radius:12px;margin-bottom:16px}
+.er .er-tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px;background:#eef3f0}
+.er .er-tag.bad{background:#fde8e6;color:#b42318}.er .er-tag.good{background:#e3f5ea;color:#146c43}
+</style>
+<div id="section-expiry_reminders" class="section er">
+  <div class="page-title"><i class="fas fa-hourglass-half me-2"></i>Merchant Expiry Reminders</div>
+  <div class="er-sub">Reminds merchants before a store subscription, product, banner or deal expires. One combined push per merchant per local day, sent at the chosen local hour.</div>
+  <div id="er_denied" hidden class="er-card">You do not have permission to view Notifications.</div>
+  <div id="er_body">
+    <div class="er-card">
+      <div style="font-weight:700;margin-bottom:6px">Settings</div>
+      <div id="er_thread" class="er-sub" style="margin:0 0 8px"></div>
+      <label class="er-sw"><input type="checkbox" id="er_enabled"> Expiry reminders enabled (all types)</label>
+      <div class="er-grid" id="er_types"></div>
+      <div class="er-grid">
+        <div><label>First reminder (days before expiry)</label><input type="number" id="er_first" min="1" max="30"></div>
+        <div><label>Final reminder (days before expiry)</label><input type="number" id="er_final" min="1" max="30"></div>
+        <div><label>Send hour (merchant's local time, 0-21)</label><input type="number" id="er_hour" min="0" max="21"></div>
+      </div>
+      <div class="er-msg" id="er_msg" role="status"></div>
+      <button type="button" class="btn-p" id="er_save">Save settings</button>
+      <button type="button" class="btn-p" id="er_dry" style="background:#fff;color:var(--primary,#3E5F55);border:1px solid var(--primary,#3E5F55)">Preview (sends nothing)</button>
+    </div>
+    <div style="font-weight:700;margin:6px 0 8px">Delivery failures</div>
+    <div class="er-tw"><table><thead><tr><th>Date</th><th>Merchant</th><th>Country</th><th>Status</th><th>Attempts</th><th>Reason</th><th>Items</th></tr></thead><tbody id="er_fail"><tr><td colspan="7">Loading...</td></tr></tbody></table></div>
+    <div style="font-weight:700;margin:6px 0 8px">Notification history</div>
+    <div class="er-tw"><table><thead><tr><th>Date</th><th>Merchant</th><th>Country / language</th><th>Status</th><th>Message</th><th>Items</th></tr></thead><tbody id="er_hist"><tr><td colspan="6">Loading...</td></tr></tbody></table></div>
+  </div>
+</div>
