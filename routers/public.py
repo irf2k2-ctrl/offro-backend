@@ -1592,14 +1592,24 @@ def get_default_images(country: str = ""):
     _ns_raw = doc.get("no_service_url", doc.get("no_service", ""))
     _ns_val = _ns_raw if isinstance(_ns_raw, str) else ""
 
-    return {
+    # YouTube entries live in the same merchant_banner list. Older apps must never receive them (they would show a broken image),
+    # so the legacy field omits them; newer apps read the ordered `merchant_banner_media` (only added when a YouTube entry exists).
+    from services import youtube_videos as _yt
+    _mb_raw = doc.get("merchant_banner", "")
+    _mb_yt = _yt.has_youtube(_mb_raw)
+    if _mb_yt:
+        _mb_raw, _mb_media = _yt.public_split(_mb_raw)
+    else:
+        _mb_media = None
+
+    resp = {
         "store":            _first(doc.get("store", "")),
         # additive: ALL usable store images for this country (rotation, like product/city); `store` stays the first one for older apps
         "store_images":     [u for u in _all_urls(doc.get("store", "")) if not u.startswith("data:video")],
         "product":          _all_urls(doc.get("product", "")),
         "offer":            _first(doc.get("offer", "")),
         "city":             _all_urls(doc.get("city", "")),
-        "merchant_banner":  _all_urls(doc.get("merchant_banner", "")),  # array — same pattern as city
+        "merchant_banner":  _all_urls(_mb_raw),  # array — same pattern as city
         # The single default banner media the admin marked "Explore <City>" ("" = none).
         "merchant_banner_explore_url": doc.get("merchant_banner_explore_url", "") or "",
         "no_service_url":   _ns_val,
@@ -1609,3 +1619,6 @@ def get_default_images(country: str = ""):
         "country": iso,
         "country_specific": _specific,
     }
+    if _mb_media is not None:
+        resp["merchant_banner_media"] = _mb_media
+    return resp

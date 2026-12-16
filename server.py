@@ -10,7 +10,7 @@ from routers import autopay
 from routers import share_earn
 from routers import merchant_products, admin_products, admin_deals, public_products, collaborations
 from routers import translations_admin, translations_public
-from routers import expiry_reminders as expiry_reminders_router, app_version, admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
+from routers import admin_youtube as admin_youtube_router, expiry_reminders as expiry_reminders_router, app_version, admin_pricing, public_pricing, admin_store_status_diag, admin_cities, security_audit, admin_account_edit, admin_pending_archive
 from database import db
 import base64, io, re, html as _html
 from services.security import cors_origins, SecurityMiddleware
@@ -62,6 +62,7 @@ app.include_router(security_audit.router, prefix="/admin")   # READ-ONLY permane
 app.include_router(admin_pricing.router, prefix="/admin")   # Pricing & Plans module: /admin/pricing-config/* (country-wise prices, tax, reward conversion)
 app.include_router(app_version.public_router)          # mandatory-update policy for the apps: GET /app-version/policy (public, read-only)
 app.include_router(app_version.router, prefix="/admin")
+app.include_router(admin_youtube_router.router, prefix="/admin")   # YouTube videos in Default Merchant Banner
 app.include_router(expiry_reminders_router.router, prefix="/admin")   # Notifications > Expiry reminders: /admin/expiry-reminders/*   # App Version Management: /admin/app-version
 app.include_router(public_pricing.router)             # read-only country pricing for the apps: /country-pricing/{code}
 app.include_router(translations_public.router)                 # Public read-only translation API (Phase G): /translations/*
@@ -456,6 +457,12 @@ def startup():
         _expiry_rem.start_if_enabled()
     except Exception as e:
         print(f"⚠️  expiry reminders setup skipped ({type(e).__name__})")
+    # YouTube videos (Default Merchant Banner): unique index on video_id.
+    try:
+        from services import youtube_videos as _yt_videos
+        _yt_videos.ensure_indexes_safe()
+    except Exception as e:
+        print(f"⚠️  youtube videos index skipped ({type(e).__name__})")
     # Ensure OTP TTL index for auto-expiry of otp_sessions collection
     try:
         from routers.otp_service import _ensure_otp_indexes

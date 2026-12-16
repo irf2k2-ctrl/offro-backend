@@ -1781,7 +1781,23 @@ function _secUrl(u) {
           <div id="di_merchant_banner_countries" class="di-countries"></div>
           <div class="di-country-hint">Select one or more countries. Leave all unticked to show it in <strong>all countries</strong>. Applies to the next image you add or upload.</div>
         </div>
-        <div style="padding:12px 16px;border-top:1px solid var(--border);background:#fafafa;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <div style="padding:10px 16px 0;border-top:1px solid var(--border);background:#fafafa;display:flex;gap:18px;align-items:center;flex-wrap:wrap" id="di_mb_source_bar">
+          <span style="font-size:12px;font-weight:700;color:var(--muted)">Source</span>
+          <label style="font-size:13px;cursor:pointer;margin:0"><input type="radio" name="di_mb_source" value="cloudinary" checked onchange="diMbSource('cloudinary')"> Cloudinary</label>
+          <label style="font-size:13px;cursor:pointer;margin:0"><input type="radio" name="di_mb_source" value="youtube" onchange="diMbSource('youtube')"> <i class="fab fa-youtube" style="color:#c4302b"></i> YouTube</label>
+        </div>
+        <div id="di_mb_youtube_row" style="display:none;padding:12px 16px;background:#fafafa">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input type="text" id="di_mb_yt_url" class="form-control" style="flex:1;min-width:240px" placeholder="Paste YouTube video link or video ID…" autocomplete="off">
+            <button class="btn btn-secondary" id="di_mb_yt_check_btn" onclick="diYtCheck()"><i class="fas fa-search me-1"></i>Check</button>
+            <button class="btn" id="di_mb_yt_add_btn" onclick="diYtAdd()" disabled><i class="fas fa-plus me-1"></i>Add YouTube video</button>
+          </div>
+          <div id="di_mb_yt_preview" style="display:none;margin-top:10px"></div>
+          <label id="di_mb_yt_approve_wrap" style="display:none;margin:10px 0 0;font-size:13px;cursor:pointer"><input type="checkbox" id="di_mb_yt_approve"> I confirm this video is <strong>approved for production</strong></label>
+          <div id="di_mb_yt_note" style="margin-top:8px;font-size:11.5px;color:var(--muted)"></div>
+          <div id="di_mb_yt_status" style="margin-top:6px;font-size:12px;font-weight:600"></div>
+        </div>
+        <div id="di_mb_cloud_row" style="padding:12px 16px;border-top:1px solid var(--border);background:#fafafa;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <input type="text" id="di_merchant_banner_url_new" class="form-control" style="flex:1;min-width:200px" placeholder="Paste HTTPS image URL…">
           <input type="file" id="di_merchant_banner_file_new" accept="image/*,video/mp4" class="form-control" style="flex:1;min-width:160px">
           <button class="btn" onclick="diAddUrl('merchant_banner')"><i class="fas fa-plus me-1"></i>Add URL</button>
@@ -9162,7 +9178,10 @@ async function loadDefaultImages() {
       const urls = Array.isArray(d[type]) ? d[type] : (d[type] ? [d[type]] : []);
       const byUrl = {};
       ((_diItems[type]) || []).forEach(i => { byUrl[i.url] = i.countries || []; });
-      _renderDiTable(type, urls, type === 'merchant_banner' ? (d.merchant_banner_explore_url || '') : '', byUrl);
+      const metaByUrl = {};
+      ((_diItems[type]) || []).forEach(i => { if (i.video) metaByUrl[i.url] = i.video; });
+      _renderDiTable(type, urls, type === 'merchant_banner' ? (d.merchant_banner_explore_url || '') : '', byUrl, metaByUrl);
+      if (type === 'merchant_banner') diYtAutoRecheck(metaByUrl);
     }
     _diVariants = d.no_service_variants || [];
     diRenderVariants();
@@ -9186,7 +9205,7 @@ async function loadDefaultImages() {
   } catch(e) { console.error('Default images load failed', e); }
 }
 
-function _renderDiTable(type, urls, exploreUrl, countriesByUrl) {
+function _renderDiTable(type, urls, exploreUrl, countriesByUrl, metaByUrl) {
   const tbody = document.getElementById(`di_${type}_body`);
   const count = document.getElementById(`di_${type}_count`);
   if (!tbody) return;
@@ -9228,9 +9247,27 @@ function _renderDiTable(type, urls, exploreUrl, countriesByUrl) {
       : isBase64
         ? `<span style="color:#856404;font-style:italic;">${escHtml(displayUrl)}</span>`
         : videoLabel + displayUrl;
-    const urlCell = `<td style="padding:6px 10px;vertical-align:middle;word-break:break-all;font-size:12px;color:var(--muted)">
+    let urlCell = `<td style="padding:6px 10px;vertical-align:middle;word-break:break-all;font-size:12px;color:var(--muted)">
       ${urlDisplay}
     </td>`;
+    const yt = (metaByUrl || {})[url];
+    let ytPreview = '';
+    if (yt) {
+      const av = yt.availability || 'unchecked';
+      const avTxt = {ok:'Playable', unavailable:'Unavailable', private:'Private', embed_disabled:'Embedding disabled', processing:'Processing', wrong_channel:'Wrong channel', unchecked:'Not checked'}[av] || av;
+      const avCol = av === 'ok' ? '#1a7f4b' : (av === 'unchecked' ? '#856404' : '#b3261e');
+      const dur = (yt.duration_seconds || yt.duration_seconds === 0) ? Math.floor(yt.duration_seconds/60) + ':' + ('0' + (yt.duration_seconds % 60)).slice(-2) : '';
+      ytPreview = `<td style="padding:6px 10px;vertical-align:middle"><div style="position:relative;width:80px;height:46px"><img src="${_secUrl(yt.thumbnail_url)}" style="width:80px;height:46px;object-fit:cover;border-radius:6px;border:1px solid #ddd" onerror="this.style.display='none'"><span style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#fff;font-size:16px;text-shadow:0 0 4px #000">&#9654;</span></div></td>`;
+      urlCell = `<td style="padding:6px 10px;vertical-align:middle;font-size:12px;color:var(--muted)">
+        <span style="font-size:10px;background:#c4302b;color:#fff;padding:2px 7px;border-radius:10px;margin-right:6px;font-weight:600"><i class="fab fa-youtube"></i> YOUTUBE</span>
+        <strong style="color:var(--text)">${escHtml(yt.title || yt.video_id || '')}</strong>
+        <div style="margin-top:3px">${escHtml(yt.channel_name || '')}${yt.channel_verified_by === 'id' ? ' <span title="Verified by channel ID" style="color:#1a7f4b">&#10003; verified</span>' : ''}${dur ? ' &middot; ' + escHtml(dur) : ''}
+          &middot; <span style="color:${avCol};font-weight:600">${escHtml(avTxt)}</span>
+          ${yt.environment ? ' &middot; ' + escHtml(String(yt.environment).toUpperCase()) : ''}
+          <button class="btn btn-sm btn-secondary" style="font-size:10.5px;padding:1px 7px;margin-left:4px" title="Check this video on YouTube again" onclick="diYtRecheck('${_secJs(yt.video_id)}')"><i class="fas fa-sync-alt"></i> Re-check</button></div>
+        <div style="margin-top:2px;word-break:break-all;opacity:.7">${escHtml(url)}</div>
+      </td>`;
+    }
     const exploreCell = type === 'merchant_banner'
       ? `<td style="padding:6px 10px;vertical-align:middle;text-align:center">
            <input type="checkbox" ${url === exploreUrl ? 'checked' : ''} style="width:18px;height:18px;cursor:pointer"
@@ -9242,7 +9279,7 @@ function _renderDiTable(type, urls, exploreUrl, countriesByUrl) {
       <button class="btn btn-sm btn-secondary" style="font-size:11px;padding:2px 8px;margin-left:2px" title="Edit countries"
         onclick="diEditCountries('${_secJs(type)}','${_secJs(safeUrl)}')">Edit</button></td>`;
     return `<tr>
-      ${previewCell}
+      ${ytPreview || previewCell}
       ${urlCell}
       ${exploreCell}
       ${countryCell}
@@ -9325,6 +9362,100 @@ async function diUploadFile(type) {
     diClearChecked(`di_${type}_countries`);
     loadDefaultImages();
   } catch(e) { msg.textContent = '✗ ' + (e.message || 'Upload failed'); msg.style.color='red'; }
+}
+
+// ── YouTube option inside the Default Merchant Banner section (manual upload phase: paste the link of a video uploaded in YouTube Studio) ──
+let _diYtPreview = null, _diYtCfg = null, _diYtRechecking = false;
+function diMbSource(src) {
+  const yt = src === 'youtube';
+  const a = document.getElementById('di_mb_youtube_row'), b = document.getElementById('di_mb_cloud_row');
+  if (a) a.style.display = yt ? 'block' : 'none';
+  if (b) b.style.display = yt ? 'none' : 'flex';
+  if (yt) diYtLoadConfig();
+}
+async function diYtLoadConfig() {
+  if (_diYtCfg) return;
+  try {
+    const r = await fetch('/admin/default-images/merchant-banner/youtube/config', {credentials:'include'});
+    if (!r.ok) return;
+    _diYtCfg = await r.json();
+    const note = document.getElementById('di_mb_yt_note');
+    if (note) note.textContent = 'Upload the video in YouTube Studio on the official OffrO channel (set it to Unlisted), then paste its link here. Maximum '
+      + _diYtCfg.max_seconds + ' seconds' + ' and ' + _diYtCfg.max_mb + ' MB (the size is checked by YouTube Studio, not here).'
+      + (_diYtCfg.environment === 'production' ? '' : ' Test videos on this environment must have a title starting with ' + _diYtCfg.staging_prefix + '.')
+      + (_diYtCfg.verified_by === 'id' ? '' : ' Note: no YouTube API key is configured, so the channel is verified by name and the duration is not checked.');
+    const ap = document.getElementById('di_mb_yt_approve_wrap');
+    if (ap) ap.style.display = _diYtCfg.environment === 'production' ? 'block' : 'none';
+  } catch (e) {}
+}
+function diYtStatus(t, ok) {
+  const el = document.getElementById('di_mb_yt_status');
+  if (el) { el.textContent = t || ''; el.style.color = ok ? 'green' : 'red'; }
+}
+async function diYtCheck() {
+  const inp = document.getElementById('di_mb_yt_url'), box = document.getElementById('di_mb_yt_preview'), add = document.getElementById('di_mb_yt_add_btn');
+  const btn = document.getElementById('di_mb_yt_check_btn');
+  _diYtPreview = null; if (add) add.disabled = true; if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+  const url = (inp && inp.value || '').trim();
+  if (!url) { diYtStatus('Please paste a YouTube link or video ID.', false); return; }
+  if (btn) btn.disabled = true; diYtStatus('Checking with YouTube…', true);
+  try {
+    const r = await fetch('/admin/default-images/merchant-banner/youtube/validate', {method:'POST', credentials:'include', headers:{'Content-Type':'application/json'}, body: JSON.stringify({url})});
+    if (!r.ok) throw new Error(await diErr(r));
+    const j = await r.json();
+    _diYtPreview = j;
+    const dur = (j.duration_seconds || j.duration_seconds === 0) ? Math.floor(j.duration_seconds/60) + ':' + ('0' + (j.duration_seconds % 60)).slice(-2) : 'not verified';
+    const warn = (j.warnings || []).map(w => `<div style="color:#856404;font-size:12px">&#9888; ${escHtml(w)}</div>`).join('');
+    const problem = j.duplicate ? 'This video is already in the list.' : (j.environment_problem && j.approval_required === false ? j.environment_problem : '');
+    box.innerHTML = `<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">
+      <img src="${_secUrl(j.thumbnail_url)}" style="width:160px;height:90px;object-fit:cover;border-radius:8px;border:1px solid #ddd" onerror="this.style.display='none'">
+      <div style="font-size:13px;min-width:220px"><div style="font-weight:700">${escHtml(j.title)}</div>
+        <div>Channel: ${escHtml(j.channel_name)} ${j.channel_verified_by === 'id' ? '<span style="color:#1a7f4b">&#10003; verified by channel ID</span>' : '<span style="color:#856404">(verified by name only)</span>'}</div>
+        <div>Duration: ${escHtml(dur)}</div><div>Environment: ${escHtml(String(j.environment).toUpperCase())}</div>${warn}
+        ${problem ? `<div style="color:#b3261e;font-weight:600;margin-top:4px">${escHtml(problem)}</div>` : ''}</div></div>`;
+    box.style.display = 'block';
+    diYtStatus(problem ? '' : 'Looks good. Choose countries above (optional) and click Add.', true);
+    if (add) add.disabled = !!problem;
+  } catch (e) { diYtStatus('✗ ' + (e.message || 'Could not check this video'), false); }
+  finally { if (btn) btn.disabled = false; }
+}
+async function diYtAdd() {
+  if (!_diYtPreview) { diYtStatus('Click Check first.', false); return; }
+  const add = document.getElementById('di_mb_yt_add_btn'); if (add) add.disabled = true;
+  const approve = document.getElementById('di_mb_yt_approve');
+  try {
+    const r = await fetch('/admin/default-images/merchant-banner/youtube', {method:'POST', credentials:'include', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({url: _diYtPreview.url, countries: diChecked('di_merchant_banner_countries'), approved_for_production: !!(approve && approve.checked)})});
+    if (!r.ok) throw new Error(await diErr(r));
+    diYtStatus('✓ YouTube video added to the Merchant Banner list.', true);
+    const inp = document.getElementById('di_mb_yt_url'); if (inp) inp.value = '';
+    const box = document.getElementById('di_mb_yt_preview'); if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+    if (approve) approve.checked = false;
+    _diYtPreview = null; diClearChecked('di_merchant_banner_countries');
+    loadDefaultImages();
+  } catch (e) { diYtStatus('✗ ' + (e.message || 'Could not add this video'), false); if (add) add.disabled = false; }
+}
+async function diYtRecheck(videoId) {
+  const msg = document.getElementById('di_msg');
+  try {
+    const r = await fetch('/admin/default-images/merchant-banner/youtube/' + encodeURIComponent(videoId) + '/recheck', {method:'POST', credentials:'include'});
+    if (!r.ok) throw new Error(await diErr(r));
+    if (msg) { msg.textContent = '✓ Video re-checked'; msg.style.color = 'green'; }
+  } catch (e) { if (msg) { msg.textContent = '✗ ' + e.message; msg.style.color = 'red'; } }
+  loadDefaultImages();
+}
+// Videos not checked for 24 hours are re-checked when the list is opened (a few at a time; never loops).
+async function diYtAutoRecheck(metaByUrl) {
+  if (_diYtRechecking) return;
+  const stale = Object.values(metaByUrl || {}).filter(v => v.needs_recheck).slice(0, 5);
+  if (!stale.length) return;
+  _diYtRechecking = true;
+  try {
+    for (const v of stale) {
+      try { await fetch('/admin/default-images/merchant-banner/youtube/' + encodeURIComponent(v.video_id) + '/recheck', {method:'POST', credentials:'include'}); } catch (e) {}
+    }
+    loadDefaultImages();
+  } finally { setTimeout(() => { _diYtRechecking = false; }, 60000); }
 }
 
 // ── Dedicated merchant banner upload with inline status feedback ──

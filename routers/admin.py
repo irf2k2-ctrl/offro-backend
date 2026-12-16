@@ -8,6 +8,7 @@ from pymongo.errors import DuplicateKeyError
 import uuid, qrcode, io, base64
 import time as _time
 from services import default_images as _di          # country mapping for Default Images
+from services import youtube_videos as _yt          # YouTube entries in the Default Merchant Banner list
 from utils import countries as _countries_mod
 from services import payment_country as _pcountry
 from services import dashboard_country as _dc        # Dashboard user country access (Stage 4)
@@ -5376,6 +5377,11 @@ def admin_get_default_images(country: str = "", a=Depends(get_current_admin)):
         raise _di_error(e)
     doc = db.settings.find_one({"_type": "default_images"})
     items = _di.admin_items(doc or {}, flt)
+    _yt_meta = _yt.meta_by_url([i["url"] for i in items.get("merchant_banner", [])])
+    if _yt_meta:                                            # additive: only present when YouTube entries exist
+        for i in items["merchant_banner"]:
+            if i["url"] in _yt_meta:
+                i["source"], i["video"] = "youtube", _yt_meta[i["url"]]
     extra = {"items": items, "filter": flt, "no_service_variants": _di.admin_variants(flt),
              "countries": _countries_mod.supported_countries()}
 
@@ -5410,6 +5416,9 @@ def admin_update_default_image_urls(body: dict, a=Depends(get_current_admin)):
         countries = _di.clean_countries(body.get("countries"))      # validated BEFORE anything is stored; [] = All countries
     except _di.DefaultImageError as e:
         raise _di_error(e)
+    if action == "add" and url and field == "merchant_banner" and _yt.is_youtube_url(url):
+        # a YouTube link must go through the YouTube option (validated, channel-checked, recorded) - never in as a plain URL
+        raise HTTPException(400, detail={"code": "use_youtube_option", "message": "Use the YouTube option to add a YouTube video."})
     if action == "add" and url:
         _di_add_url(field, url)
         if countries:
@@ -5420,6 +5429,11 @@ def admin_update_default_image_urls(body: dict, a=Depends(get_current_admin)):
             {"$pull": {field: url}}
         )
         _di.clear_mapping(field, url)
+        if field == "merchant_banner":
+            try:
+                _yt.remove_record(url)      # YouTube entry: drop its details record (the YouTube video itself is never touched)
+            except Exception:
+                pass
         # Removing the media that carried the "Explore <City>" flag clears the flag too.
         if field == "merchant_banner":
             db.settings.update_one(
