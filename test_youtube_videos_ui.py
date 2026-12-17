@@ -8,10 +8,10 @@ import pytest
 from test_default_images_country_ui import COUNTRIES, U, dashboard, open_page, pw  # noqa: F401  (fixtures/helpers shared with the Default Images UI tests)
 
 YT_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-VIDEO = {"video_id": "dQw4w9WgXcQ", "url": YT_URL, "title": "[STAGING] Diwali <b>promo</b>", "thumbnail_url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+VIDEO = {"video_id": "dQw4w9WgXcQ", "url": YT_URL, "title": "Diwali <b>promo</b>", "thumbnail_url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
          "channel_name": "OffrO", "channel_verified_by": "id", "duration_seconds": 95, "availability": "ok", "environment": "staging", "needs_recheck": False}
 PREVIEW = {**VIDEO, "duplicate": False, "environment_problem": "", "approval_required": False, "warnings": [], "description": ""}
-CFG = {"max_seconds": 180, "max_mb": 200, "mb_enforced": False, "environment": "staging", "staging_prefix": "[STAGING]", "verified_by": "id"}
+CFG = {"max_seconds": 180, "max_mb": 200, "mb_enforced": False, "environment": "staging", "verified_by": "id"}
 
 
 def payload(extra_video=True, explore=""):
@@ -92,7 +92,7 @@ def test_check_shows_thumbnail_title_verified_channel_and_duration_then_add_post
         pg.click("#di_mb_yt_check_btn")
         pg.wait_for_selector("#di_mb_yt_preview img", state="attached")
         t = pg.inner_text("#di_mb_yt_preview")
-        assert "OffrO" in t and "verified by channel ID" in t and "1:35" in t and "[STAGING] Diwali" in t
+        assert "OffrO" in t and "verified by channel ID" in t and "1:35" in t and "Diwali" in t and "[STAGING]" not in t
         assert pg.locator("#di_mb_yt_preview img").get_attribute("src").startswith("https://i.ytimg.com/")
         assert not pg.is_disabled("#di_mb_yt_add_btn") and not pg.is_visible("#di_mb_yt_approve_wrap")
         pg.check("#di_merchant_banner_countries input[value=SA]")                           # the SAME country boxes as Cloudinary
@@ -139,7 +139,7 @@ def test_staging_explains_the_prefix_and_limits(html):
         pg.check("input[name=di_mb_source][value=youtube]")
         pg.wait_for_function("document.getElementById('di_mb_yt_note').textContent.length > 20")
         n = pg.inner_text("#di_mb_yt_note")
-        assert "180 seconds" in n and "200 MB" in n and "[STAGING]" in n
+        assert "180 seconds" in n and "200 MB" in n and "[STAGING]" not in n and "title starting" not in n
         b.close()
 
 

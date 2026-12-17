@@ -97,7 +97,7 @@ def test_validate_previews_thumbnail_title_channel_duration_and_writes_nothing()
     r = web.post(BASE + "/validate", json={"url": f"https://youtu.be/{V1}"}, headers=h)
     assert r.status_code == 200, r.text
     j = r.json()
-    assert j["video_id"] == V1 and j["title"].startswith("[STAGING]") and j["duration_seconds"] == 90
+    assert j["video_id"] == V1 and j["title"] == "Diwali promo" and j["duration_seconds"] == 90      # environment label never part of the title
     assert j["thumbnail_url"] == f"https://i.ytimg.com/vi/{V1}/hqdefault.jpg" and j["channel_verified_by"] == "id" and j["duration_seconds"] == 90
     assert j["duplicate"] is False and j["environment"] == "staging" and j["environment_problem"] == ""
     assert DB.settings.count_documents({}) == 0 and DB[YT.COLLECTION].count_documents({}) == 0
@@ -191,16 +191,37 @@ def test_oembed_fallback_without_key_verifies_by_name_and_warns(monkeypatch):
 
 
 # ── environment rules ───────────────────────────────────────────────────────────────────────────
-def test_staging_requires_the_staging_title_prefix(world):
+def test_staging_accepts_a_normal_youtube_title_and_never_stores_or_serves_environment_labels(world):
     world[V1] = _info(title="Diwali promo")
     r = add(sa())
-    assert r.status_code == 400 and r.json()["detail"]["code"] == "staging_title_required"
+    assert r.status_code == 200, r.text
+    assert DB[YT.COLLECTION].find_one({"video_id": V1})["title"] == "Diwali promo"
+    # a video whose YouTube title carries a label (earlier versions required one on staging) is stored clean
+    world[V2] = _info(title="[STAGING] Second")
+    assert add(sa(), V2).status_code == 200
+    assert DB[YT.COLLECTION].find_one({"video_id": V2})["title"] == "Second"
 
 
-def test_production_rejects_staging_videos_and_needs_approval(world, monkeypatch):
+def test_clean_title_strips_only_leading_environment_labels():
+    for raw, want in [("[STAGING] OffrO promo", "OffrO promo"), ("[staging] OffrO promo", "OffrO promo"), ("[Production] OffrO", "OffrO"),
+                      ("  [PROD] - OffrO", "OffrO"), ("[STAGING][PRODUCTION] OffrO", "OffrO"), ("(staging): OffrO", "OffrO"),
+                      ("OffrO [staging] review", "OffrO [staging] review"), ("OffrO", "OffrO"), ("", ""), (None, "")]:
+        assert YT.clean_title(raw) == want, raw
+
+
+def test_old_records_with_a_label_are_served_clean_everywhere(world):
+    world[V1] = _info(title="Diwali promo")
+    assert add(sa()).status_code == 200
+    DB[YT.COLLECTION].update_one({"video_id": V1}, {"$set": {"title": "[STAGING] OffrO Diwali promo"}})      # legacy stored value
+    assert YT.view(DB[YT.COLLECTION].find_one({"video_id": V1}))["title"] == "OffrO Diwali promo"
+    _legacy, media = YT.public_split([YT.canonical_url(V1)])
+    assert media[0]["title"] == "OffrO Diwali promo"
+
+
+def test_production_needs_approval_and_stores_a_clean_title(world, monkeypatch):
     monkeypatch.setenv("OFFRO_ENVIRONMENT", "production")
     h = sa()
-    assert add(h).json()["detail"]["code"] == "staging_video_in_production"          # [STAGING] title
+    assert add(h).json()["detail"]["code"] == "approval_required"
     world[V2] = _info(title="Diwali offers")
     assert add(h, V2).json()["detail"]["code"] == "approval_required"
     assert add(h, V2, approved_for_production="yes").json()["detail"]["code"] == "approval_required"   # only literal true counts
@@ -428,7 +449,7 @@ def test_permissions_settings_edit_required():
 
 def test_config_endpoint_reports_limits_environment_and_verification_mode():
     j = web.get(BASE + "/config", headers=sa()).json()
-    assert j["max_seconds"] == 180 and j["max_mb"] == 200 and j["environment"] == "staging" and j["verified_by"] == "id" and j["staging_prefix"] == "[STAGING]"
+    assert j["max_seconds"] == 180 and j["max_mb"] == 200 and j["environment"] == "staging" and j["verified_by"] == "id"
     assert "k-test" not in str(j)
 
 

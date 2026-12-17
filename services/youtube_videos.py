@@ -13,7 +13,7 @@ Integration with the existing Default Images model (nothing there changes):
 
 Environment (YOUTUBE_CHANNEL_ID, YOUTUBE_API_KEY, YOUTUBE_CHANNEL_NAME, YOUTUBE_CHANNEL_HANDLE, ADMIN_VIDEO_MAX_SECONDS, ADMIN_VIDEO_MAX_MB):
 see the constants below. Staging and production share one YouTube channel but have separate databases; this module additionally stamps every
-record with the environment (services.app_environment) and applies the [STAGING] title / production approval rules.
+record with the environment (services.app_environment) and applies the production approval rule. Titles are always stored/served without environment labels.
 """
 import logging
 import os
@@ -27,7 +27,14 @@ logger = logging.getLogger("offro.youtube_videos")
 
 COLLECTION = "admin_videos"
 CATEGORY = "merchant_banner"
-STAGING_PREFIX = "[STAGING]"
+# Environment labels must never be part of a customer-facing title. Older records (and videos whose YouTube title was named with one, because
+# earlier versions required "[STAGING]" there) are cleaned here, at the source, for every consumer: dashboard, public API, apps.
+_ENV_LABEL = re.compile(r"^\s*(?:[\[\(]\s*(?:staging|production|prod)\s*[\]\)]\s*[:\-\u2013\u2014]?\s*)+", re.I)
+
+
+def clean_title(title) -> str:
+    t = _ENV_LABEL.sub("", str(title or "")).strip()
+    return t
 DEFAULT_MAX_SECONDS = 180
 DEFAULT_MAX_MB = 200
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -234,7 +241,7 @@ def verify(raw) -> dict:
     dur = info.get("duration_seconds")
     if dur is not None and dur > max_seconds():
         raise YtError("too_long", "This video is %d seconds long. The maximum is %d seconds." % (dur, max_seconds()))
-    out = {"video_id": vid, "url": canonical_url(vid), "title": str(info.get("title", ""))[:200],
+    out = {"video_id": vid, "url": canonical_url(vid), "title": clean_title(info.get("title", ""))[:200],
            "description": str(info.get("description", ""))[:1000],
            "thumbnail_url": _thumb(vid), "channel_id": info.get("channel_id", "") or "",
            "channel_name": str(info.get("channel_name", ""))[:100], "channel_verified_by": by,
@@ -252,19 +259,13 @@ def environment() -> str:
 
 
 def check_environment_rules(title: str, approved: bool) -> str:
-    """Returns the environment stamp, or raises YtError. staging/dev/test: title must start with [STAGING]. production: a [STAGING] title
-    is refused and the admin must confirm 'approved for production'. unknown environment: refused (fail closed)."""
+    """Returns the environment stamp, or raises YtError. The environment decides which database/backend the app talks to; it never changes the
+    title. production: the admin must confirm 'approved for production'. unknown environment: refused (fail closed)."""
     env = environment()
-    tagged = str(title or "").strip().upper().startswith(STAGING_PREFIX)
     if env == "production":
-        if tagged:
-            raise YtError("staging_video_in_production", "This is a [STAGING] test video and cannot be used in production.")
         if not approved:
             raise YtError("approval_required", "Please confirm this video is approved for production.")
-    elif env in ("staging", "development", "test"):
-        if not tagged:
-            raise YtError("staging_title_required", "On staging the YouTube title must start with %s so test videos are recognisable." % STAGING_PREFIX)
-    else:
+    elif env not in ("staging", "development", "test"):
         raise YtError("unknown_environment", "The server environment is not set (OFFRO_ENVIRONMENT), so videos cannot be added.", 503)
     return env
 
@@ -312,7 +313,7 @@ def view(d: dict) -> dict:
     """Dashboard-safe view of one record (no internal ids / actor ids)."""
     def iso(x):
         return x.isoformat() + "Z" if hasattr(x, "isoformat") else x
-    return {"video_id": d.get("video_id"), "url": d.get("url"), "title": d.get("title", ""), "thumbnail_url": d.get("thumbnail_url", ""),
+    return {"video_id": d.get("video_id"), "url": d.get("url"), "title": clean_title(d.get("title", "")), "thumbnail_url": d.get("thumbnail_url", ""),
             "channel_name": d.get("channel_name", ""), "channel_verified_by": d.get("channel_verified_by", ""),
             "duration_seconds": d.get("duration_seconds"), "availability": d.get("availability", "unchecked"),
             "environment": d.get("environment", ""), "approved_for_production": bool(d.get("approved_for_production")),
@@ -379,7 +380,7 @@ def recheck(video_id: str) -> dict:
     if info.get("found"):
         for k_src, k_dst in (("title", "title"), ("channel_name", "channel_name"), ("duration_seconds", "duration_seconds")):
             if info.get(k_src) not in (None, ""):
-                upd[k_dst] = info[k_src]
+                upd[k_dst] = clean_title(info[k_src]) if k_dst == "title" else info[k_src]
         if by:
             upd["channel_verified_by"] = by
     dur = upd.get("duration_seconds")
@@ -413,7 +414,7 @@ def public_split(urls) -> tuple:
         if is_youtube_url(u):
             d = db[COLLECTION].find_one({"video_id": parse_video_id(u)})
             if d and d.get("availability") == "ok":
-                media.append({"type": "youtube", "url": u, "video_id": d["video_id"], "title": d.get("title", ""),
+                media.append({"type": "youtube", "url": u, "video_id": d["video_id"], "title": clean_title(d.get("title", "")),
                               "thumbnail_url": d.get("thumbnail_url") or _thumb(d["video_id"]),
                               "duration_seconds": d.get("duration_seconds")})
         else:

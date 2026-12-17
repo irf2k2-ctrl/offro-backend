@@ -44,6 +44,8 @@ app.include_router(collaborations.merchant_router)    # /merchant/collab/...
 app.include_router(collaborations.influencer_router)  # /influencer/opportunities/...
 app.include_router(popup_campaigns.router)
 app.include_router(webhook.router)          # WhatsApp Cloud API webhook — no prefix
+from services import wa_admin_alert as _wa_admin_alert
+_wa_admin_alert.register()                  # admin push on incoming WhatsApp messages (inactive unless explicitly enabled); webhook.py is untouched
 app.include_router(autopay.merchant_router)  # /merchant/autopay/* (Razorpay UPI AutoPay, India)
 app.include_router(autopay.admin_router)    # POST /admin/accounts/{id}/stores/{id}/autopay/cancel (Admin Dashboard)
 app.include_router(autopay.webhook_router)   # POST /webhooks/razorpay (signed, idempotent)

@@ -9382,7 +9382,6 @@ async function diYtLoadConfig() {
     const note = document.getElementById('di_mb_yt_note');
     if (note) note.textContent = 'Upload the video in YouTube Studio on the official OffrO channel (set it to Unlisted), then paste its link here. Maximum '
       + _diYtCfg.max_seconds + ' seconds' + ' and ' + _diYtCfg.max_mb + ' MB (the size is checked by YouTube Studio, not here).'
-      + (_diYtCfg.environment === 'production' ? '' : ' Test videos on this environment must have a title starting with ' + _diYtCfg.staging_prefix + '.')
       + (_diYtCfg.verified_by === 'id' ? '' : ' Note: no YouTube API key is configured, so the channel is verified by name and the duration is not checked.');
     const ap = document.getElementById('di_mb_yt_approve_wrap');
     if (ap) ap.style.display = _diYtCfg.environment === 'production' ? 'block' : 'none';

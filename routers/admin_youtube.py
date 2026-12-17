@@ -24,7 +24,7 @@ def _err(e: YT.YtError):
 @router.get("/config")
 def youtube_config(a=Depends(get_current_admin)):
     _check_perm(a, "Settings", "view")
-    return {**YT.limits(), "environment": YT.environment(), "staging_prefix": YT.STAGING_PREFIX,
+    return {**YT.limits(), "environment": YT.environment(),
             "verified_by": "id" if (YT.api_key() and YT.channel_id()) else "name"}
 
 
