@@ -376,10 +376,10 @@ def test_the_closed_safety_gaps_are_documented():
 def test_the_section_supplies_its_own_frame_clear_of_the_fixed_sidebar():
     css = read(CSS_PATH)
     # the dashboard's sidebar is 230px and its .main wrapper closes before the include; the module must offset itself
-    assert re.search(r"\.sidebar\{width:230px;", DASH)
+    assert re.search(r"\.sidebar\{width:var\(--sb-w,230px\);", DASH) and "html{--sb-w:230px;}" in DASH      # 230px unless the sidebar is collapsed
     assert DASH.index("{% include \"partials/wa_campaigns.html\" %}") > DASH.index('<div class="main">')
     frame = re.search(r"\.section\.wac\.active\{([^}]*)\}", css).group(1)
-    assert "position:absolute" in frame and "top:0" in frame and "left:230px" in frame and "right:0" in frame and "padding:24px" in frame
+    assert "position:absolute" in frame and "top:0" in frame and "left:var(--sb-w,230px)" in frame and "right:0" in frame and "padding:24px" in frame
     assert re.search(r"@media \(max-width:768px\)\{\.section\.wac\.active\{left:0;", css)     # same breakpoint as the dashboard's own .main rule
     assert "@media (max-width: 768px)" in DASH or "@media (max-width:768px)" in DASH
     # only the active module section is positioned; an inactive one keeps the dashboard's display:none

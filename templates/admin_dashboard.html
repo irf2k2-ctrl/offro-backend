@@ -8,11 +8,12 @@
 <title>Admin Dashboard - Offro</title>
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
 <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
+<script>/* offro-sidebar-collapse: apply the saved preference before first paint */try{if(localStorage.getItem("offro_admin_sidebar")==="collapsed")document.documentElement.classList.add("sb-collapsed");}catch(e){}</script>
     <style>
 :root{--bg:#FDFBF6;--sidebar:#3E5F55;--primary:#3E5F55;--accent:#A9CDBA;--light:#CDEBD6;--beige:#E7D7C8;--text:#2c3e35;--muted:#6b8c7e;--border:#d4e8de;--danger:#c0392b;--warning:#e67e22;}
 *{box-sizing:border-box;}
 body{background:#FDFBF6;color:#2c3e35;font-family:'Segoe UI',sans-serif;margin:0;}
-.sidebar{width:230px;height:100vh;background:var(--sidebar);position:fixed;padding:20px 16px;top:0;left:0;overflow-y:auto;display:flex;flex-direction:column;gap:2px;}
+.sidebar{width:var(--sb-w,230px);height:100vh;background:var(--sidebar);position:fixed;padding:20px 16px;top:0;left:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:2px;}
 .sidebar-logo{display:flex;align-items:center;gap:9px;margin-bottom:2px;}
 .sidebar-logo svg{width:32px;height:32px;flex-shrink:0;}
 .sidebar-logo-text{color:white;font-size:16px;font-weight:800;}
@@ -40,7 +41,7 @@ body.rbac-ready .sidebar a[onclick][style*="display: none"] { opacity: 0; }
 @media (prefers-reduced-motion:reduce){.sidebar .nav-group-body,.sidebar .nav-chev{transition:none!important;}}
 .sidebar .logout{margin-top:auto;color:#f4a49a!important;}
 .sidebar .logout:hover{background:rgba(255,100,80,.15)!important;}
-.main{margin-left:230px;padding:24px;min-height:100vh;}
+.main{margin-left:var(--sb-w,230px);padding:24px;min-height:100vh;}
 .page-title{font-size:18px;font-weight:700;color:var(--primary);margin-bottom:18px;white-space:normal;overflow:visible;}
 .di-countries{display:flex;flex-wrap:wrap;gap:6px 14px;margin:6px 0}
 .di-country{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;cursor:pointer;margin:0}
@@ -54,7 +55,7 @@ body.rbac-ready .sidebar a[onclick][style*="display: none"] { opacity: 0; }
 .card-stat h3{font-size:30px;color:var(--primary);font-weight:700;margin:0;}
 .card-stat p{color:var(--muted);margin:4px 0 0;font-size:12px;}
 .card-stat.warn h3{color:var(--warning);}
-.section{display:none;}.section.active{display:block;min-height:0;}#section-wa_chat.active{position:fixed;left:230px;top:0;right:0;bottom:0;z-index:100;background:var(--bg);display:flex;flex-direction:column;padding:12px 20px 0;margin:0;}
+.section{display:none;}.section.active{display:block;min-height:0;}#section-wa_chat.active{position:fixed;left:var(--sb-w,230px);top:0;right:0;bottom:0;z-index:100;background:var(--bg);display:flex;flex-direction:column;padding:12px 20px 0;margin:0;}
 .table-wrap{background:white;border-radius:12px;border:1px solid var(--border);overflow-x:auto;-webkit-overflow-scrolling:touch;box-shadow:0 2px 8px rgba(62,95,85,.06);}
 .table-wrap table{min-width:720px;}
 table{width:100%;border-collapse:collapse;}
@@ -149,6 +150,39 @@ td[style*="sticky"]{background:#fff;}
     .main { margin-left:0 !important; padding:16px; } #section-wa_chat.active { left:0 !important; }
     .menu-toggle { display:block !important; }
 }
+/* ── COLLAPSIBLE SIDEBAR (offro-sidebar-collapse) ──
+   One variable (--sb-w) drives the sidebar width, the .main offset and the Live Chat offset, so every page follows automatically. */
+html{--sb-w:230px;}
+html.sb-collapsed{--sb-w:68px;}
+.sidebar{transition:width .22s ease,transform .22s ease;}
+.main,#section-wa_chat.active{transition:margin-left .22s ease,left .22s ease;}
+.sidebar-collapse-btn{display:none;align-self:flex-end;align-items:center;justify-content:center;flex:0 0 auto;width:30px;height:30px;margin:-6px 0 8px;padding:0;border-radius:8px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.10);color:#fff;cursor:pointer;font-size:12px;transition:background .15s;}
+.sidebar-collapse-btn:hover{background:rgba(255,255,255,.22);}
+.sidebar-collapse-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.sidebar-collapse-btn i{transition:transform .22s ease;}
+.sidebar-backdrop{display:none;}
+@media (min-width:769px){
+  .sidebar-collapse-btn{display:inline-flex;}
+  html.sb-collapsed .sidebar{padding:20px 8px;}
+  html.sb-collapsed .sidebar-collapse-btn{align-self:center;}
+  html.sb-collapsed .sidebar-collapse-btn i{transform:rotate(180deg);}
+  html.sb-collapsed .sidebar-logo,html.sb-collapsed .sidebar-sub{display:none;}
+  html.sb-collapsed .sidebar #sidebar_profile{padding:6px;justify-content:center;margin:4px 0;}
+  html.sb-collapsed .sidebar #sidebar_profile>div:last-child{display:none;}
+  /* icon-only: the link text is a bare text node, so it is hidden with font-size:0 and the icon keeps its own size (titles give the names) */
+  html.sb-collapsed .sidebar a{font-size:0;gap:0;justify-content:center;padding:10px 0;}
+  html.sb-collapsed .sidebar a i{font-size:15px;}
+  html.sb-collapsed .sidebar .nav-group-head{display:none;}
+  html.sb-collapsed .sidebar .nav-group-body{grid-template-rows:1fr;visibility:visible;transition:none;}
+  html.sb-collapsed .sidebar .nav-group-inner a{padding:10px 0;}
+  html.sb-collapsed .sidebar .nav-group{border-top:1px solid rgba(255,255,255,.1);margin-top:6px;padding-top:6px;}
+}
+@media (max-width:768px){
+  html.sb-collapsed{--sb-w:230px;}          /* the phone drawer is always the full menu */
+  .sidebar.open{z-index:1045;}
+  body.sb-open .sidebar-backdrop{display:block;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.35);z-index:1044;}
+}
+@media (prefers-reduced-motion:reduce){.sidebar,.main,#section-wa_chat.active,.sidebar-collapse-btn i{transition:none!important;}}
 /* ── WhatsApp Live Chat Layout ── */
 .wa-chat-wrap{display:flex;flex-direction:row!important;flex:1 1 0;min-height:0;min-width:0;width:100%;border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#fff;box-shadow:0 2px 8px rgba(62,95,85,.08);margin-bottom:12px;}
 .wa-left{width:290px!important;min-width:290px!important;max-width:290px!important;flex:0 0 290px!important;border-right:1px solid var(--border);display:flex!important;flex-direction:column!important;background:#fafafa;}
@@ -193,7 +227,7 @@ function _secUrl(u) {
   return ok ? escHtml(u) : '';
 }
 </script>
-<link rel="stylesheet" href="/static/css/wa_campaigns.css?v=2g3">
+<link rel="stylesheet" href="/static/css/wa_campaigns.css?v=2g4">
 <link rel="stylesheet" href="/static/css/translations.css?v=h4">
 <link rel="stylesheet" href="/static/css/pricing_plans.css?v=pp4">
 <link rel="stylesheet" href="/static/css/cities.css?v=c1">
@@ -201,6 +235,7 @@ function _secUrl(u) {
 <body>
 
 <div class="sidebar" id="sidebar">
+<button type="button" class="sidebar-collapse-btn" id="sidebar_collapse_btn" onclick="toggleSidebarCollapse()" aria-controls="sidebar" aria-expanded="true" aria-label="Collapse sidebar" title="Collapse sidebar"><i class="fas fa-chevron-left" aria-hidden="true"></i></button>
 <button class="sidebar-close-btn" onclick="closeSidebar()"><i class="fas fa-times"></i></button>
   <div class="sidebar-logo">
     <img src="https://base44.app/api/apps/69dc008cb5876dcb8680be38/files/mp/public/69dc008cb5876dcb8680be38/1caf87ac0_ea8e1d785_realpngfile.png" 
@@ -283,6 +318,7 @@ function _secUrl(u) {
   <a href="#" class="logout" onclick="logout()"><i class="fas fa-sign-out-alt fa-fw"></i> Logout</a>
 </div>
 
+<div class="sidebar-backdrop" id="sidebar_backdrop" onclick="closeSidebar()"></div>
 <div class="main">
 <button class="menu-toggle" onclick="openSidebar()"><i class="fas fa-bars"></i> Menu</button>
 
@@ -6817,9 +6853,27 @@ async function deleteGiftCard(id) {
 }
 
 
-function closeSidebar() { document.getElementById("sidebar").classList.remove("open"); }
+function closeSidebar() { document.getElementById("sidebar").classList.remove("open"); document.body.classList.remove("sb-open"); }
 
-function openSidebar()  { document.getElementById("sidebar").classList.add("open"); }
+function openSidebar()  { document.getElementById("sidebar").classList.add("open"); document.body.classList.add("sb-open"); }
+
+// ── Collapsible sidebar (desktop): preference kept in localStorage; the same <html> class drives every page (offro-sidebar-collapse) ──
+var _SB_KEY = "offro_admin_sidebar";
+function _sbApply(collapsed) {
+  document.documentElement.classList.toggle("sb-collapsed", !!collapsed);
+  var b = document.getElementById("sidebar_collapse_btn");
+  if (b) { var t = collapsed ? "Expand sidebar" : "Collapse sidebar"; b.title = t; b.setAttribute("aria-label", t); b.setAttribute("aria-expanded", collapsed ? "false" : "true"); }
+  document.querySelectorAll(".sidebar a").forEach(function (a) {          // names as tooltips while only icons are visible
+    if (collapsed) { a.title = (a.textContent || "").trim(); } else { a.removeAttribute("title"); }
+  });
+}
+function toggleSidebarCollapse() {
+  var c = !document.documentElement.classList.contains("sb-collapsed");
+  _sbApply(c);
+  try { localStorage.setItem(_SB_KEY, c ? "collapsed" : "expanded"); } catch (e) {}
+  setTimeout(function () { window.dispatchEvent(new Event("resize")); }, 260);   // charts/tables re-measure after the width animation
+}
+_sbApply(document.documentElement.classList.contains("sb-collapsed"));
 
 async function deleteProductCardAdmin(id) {
     if (!confirm("Delete product card?")) return;

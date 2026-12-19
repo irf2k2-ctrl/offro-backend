@@ -4,7 +4,7 @@
    in the flow as an empty block above it. So the active section is placed absolutely at the top of the page, clear of the fixed 230px
    sidebar, with .main's 24px padding. An absolutely positioned box still extends the page's scroll height. Mirrors the dashboard's
    768px breakpoint, where the sidebar is hidden. */
-.section.wac.active{position:absolute;top:0;left:230px;right:0;margin:0;padding:24px;min-width:0;overflow-x:hidden;}
+.section.wac.active{position:absolute;top:0;left:var(--sb-w,230px);right:0;margin:0;padding:24px;min-width:0;overflow-x:hidden;transition:left .22s ease;}   /* --sb-w: 230px, or 68px while the sidebar is collapsed */
 @media (max-width:768px){.section.wac.active{left:0;padding:16px;}}
 /* overview cards: responsive grid (1 column on narrow, 2 on medium, 3 on wide desktops); overrides the Bootstrap row/col widths in markup */
 .wac .wac-cards{display:grid;grid-template-columns:1fr;gap:14px;margin:0;}
