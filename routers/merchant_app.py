@@ -17,6 +17,12 @@ def _cloudinary_upload(b64_or_url: str, folder: str = "offro") -> str:
     """Upload base64 to Cloudinary → secure_url. No-op if not configured or already URL."""
     if not b64_or_url:
         return b64_or_url
+    # R2 first (new uploads). Existing http(s) URLs pass through untouched below; R2 off/failed -> old behaviour.
+    if not str(b64_or_url).startswith(("http://", "https://")):
+        from services import r2_storage as _r2
+        _r2_url = _r2.try_upload_base64(b64_or_url, folder)
+        if _r2_url:
+            return _r2_url
     cloud  = _cld_os.getenv("CLOUDINARY_CLOUD_NAME", "")
     api_key= _cld_os.getenv("CLOUDINARY_API_KEY", "")
     secret = _cld_os.getenv("CLOUDINARY_API_SECRET", "")
@@ -48,6 +54,9 @@ def _cloudinary_upload(b64_or_url: str, folder: str = "offro") -> str:
 
 def _make_thumb_url(cdn_url: str, w: int = 300) -> str:
     """Return Cloudinary thumbnail URL."""
+    from services import r2_storage as _r2
+    if _r2.is_r2_url(cdn_url):
+        return _r2.thumb_url_for(cdn_url)
     if "cloudinary.com" in str(cdn_url):
         return cdn_url.replace("/upload/", f"/upload/w_{w},c_fill,q_auto,f_auto/")
     return ""
@@ -701,6 +710,15 @@ def reset_store_qr(sid: str, m=Depends(get_merchant)):
     return {"qr_code": qr_b64, "message": "QR code regenerated"}
 
 
+def _r2_confirmed(url, m) -> bool:
+    """True only for an R2 image URL that the direct-upload confirm step accepted for this very account."""
+    try:
+        from routers import media_upload as _mu
+        return _mu.is_confirmed_url(url, str(m.get("_id")))
+    except Exception:
+        return False
+
+
 @router.put("/stores/{sid}")
 def update_merchant_store(sid: str, data: dict, m=Depends(get_merchant)):
     store = db.stores.find_one({"_id": ObjectId(sid), "merchant_id": _mid(m)})
@@ -758,9 +776,17 @@ def update_merchant_store(sid: str, data: dict, m=Depends(get_merchant)):
         upd["image_url"]   = _cloudinary_upload(new_image, folder="offro/stores")
         upd["image_thumb"] = _make_thumb_url(upd["image_url"])
         upd["image"]       = None  # clear raw base64, mirror create_merchant_store
+    elif new_image and _r2_confirmed(new_image, m):
+        # Direct-from-app upload: an R2 URL that /media/upload/confirm confirmed for THIS account (any other URL is still ignored).
+        upd["image_url"]   = new_image
+        upd["image_thumb"] = _make_thumb_url(new_image)
+        upd["image"]       = None
     new_image2 = data.get("image2")
     if new_image2 and isinstance(new_image2, str) and new_image2.startswith("data:"):
         upd["image2_url"] = _cloudinary_upload(new_image2, folder="offro/stores")
+        upd["image2"]     = None
+    elif new_image2 and _r2_confirmed(new_image2, m):
+        upd["image2_url"] = new_image2
         upd["image2"]     = None
     if upd: db.stores.update_one({"_id": ObjectId(sid)}, {"$set": upd})
     return {"message": "Store updated"}

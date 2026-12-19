@@ -101,6 +101,12 @@ def _cloudinary_upload(b64_or_url: str, folder: str = "offro") -> str:
     """Upload base64 to Cloudinary → secure_url. No-op if not configured or already URL."""
     if not b64_or_url:
         return b64_or_url
+    # R2 first (new uploads). Existing http(s) URLs pass through untouched below; R2 off/failed -> old behaviour.
+    if not str(b64_or_url).startswith(("http://", "https://")):
+        from services import r2_storage as _r2
+        _r2_url = _r2.try_upload_base64(b64_or_url, folder)
+        if _r2_url:
+            return _r2_url
     cloud  = _cld_os.getenv("CLOUDINARY_CLOUD_NAME", "")
     api_key= _cld_os.getenv("CLOUDINARY_API_KEY", "")
     secret = _cld_os.getenv("CLOUDINARY_API_SECRET", "")
@@ -176,6 +182,9 @@ def _cloudinary_upload_video(b64_data: str, folder: str = "offro") -> str:
 
 
 def _make_thumb_url(cdn_url: str, w: int = 300) -> str:
+    from services import r2_storage as _r2
+    if _r2.is_r2_url(cdn_url):
+        return _r2.thumb_url_for(cdn_url)
     if "cloudinary.com" in str(cdn_url):
         return cdn_url.replace("/upload/", f"/upload/w_{w},c_fill,q_auto,f_auto/")
     return ""
@@ -615,13 +624,14 @@ async def upload_category_image(name: str, file: UploadFile = File(...), a=Depen
     secret = _upl_os.getenv("CLOUDINARY_API_SECRET", "")
     image_url = b64   # default: base64 fallback
     via = "base64"
-    if cloud and api_key and secret:
-        print(f"[UPLOAD] Trying Cloudinary for category '{name}'...")
+    from services import r2_storage as _r2
+    if (cloud and api_key and secret) or _r2.is_configured():
+        print(f"[UPLOAD] Trying CDN storage for category '{name}'...")
         cdn = _cloudinary_upload(b64, folder="offro/categories")
         if cdn and cdn.startswith("http"):
             image_url = cdn
-            via = "cloudinary"
-            print(f"[UPLOAD] Cloudinary success: {cdn[:60]}...")
+            via = "r2" if _r2.is_r2_url(cdn) else "cloudinary"
+            print(f"[UPLOAD] CDN success via {via}")
         else:
             print(f"[WARN] Cloudinary upload failed for category '{name}', using base64 fallback")
     else:

@@ -44,6 +44,8 @@ app.include_router(collaborations.merchant_router)    # /merchant/collab/...
 app.include_router(collaborations.influencer_router)  # /influencer/opportunities/...
 app.include_router(popup_campaigns.router)
 app.include_router(webhook.router)          # WhatsApp Cloud API webhook — no prefix
+from routers import media_upload as _media_upload   # presigned direct-to-R2 image upload (off until R2_* env vars are set)
+app.include_router(_media_upload.router)
 from services import wa_admin_alert as _wa_admin_alert
 _wa_admin_alert.register()                  # admin push on incoming WhatsApp messages (inactive unless explicitly enabled); webhook.py is untouched
 app.include_router(autopay.merchant_router)  # /merchant/autopay/* (Razorpay UPI AutoPay, India)
